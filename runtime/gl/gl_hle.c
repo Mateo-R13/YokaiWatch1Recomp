@@ -551,6 +551,13 @@ typedef struct {
 } WsProg;
 static WsProg g_ws_progs[WS_PROG_CAP];
 static uint64_t g_ws_patched_vs, g_ws_patched_fs;
+// Geometry-shader path (runtime/gl/gl_widescreen.c): per vertex shader, the generated geometry shader
+// source, its compiled object, and the per-vertex fallback source used if it fails to compile.
+static char *g_vs_gs_src[WS_SHADER_IDS];
+static char *g_vs_fallback_src[WS_SHADER_IDS];
+static GLuint g_vs_gs[WS_SHADER_IDS];
+static GLuint g_prog_vs[WS_SHADER_IDS];
+static uint64_t g_ws_gs_ok, g_ws_gs_fail;
 
 // The game draws its 3D scene and UI into a 2048x2048 RGBA8 texture (+ 2048x2048 D24S8 renderbuffer)
 // with a 1920x1080 viewport, then copies it to the default framebuffer with one full-screen quad
@@ -1323,9 +1330,10 @@ void gl_hle_log_summary(void) {
         g_sh_audit_texelfetch, g_sh_audit_dfdx, g_sh_audit_gauss_uni);
     LOG("[gl] SUMMARY canvas: %dx%d allocs=%llu companions=%llu\n", g_canvas_w, g_canvas_h,
         (unsigned long long)g_canvas_allocs, (unsigned long long)g_canvas_companions);
-    LOG("[gl] SUMMARY widescreen: active=%d virtual=%dx%d pillar_x=%d clip_x=%.4f patched_vs=%llu patched_fs=%llu\n",
+    LOG("[gl] SUMMARY widescreen: active=%d virtual=%dx%d pillar_x=%d clip_x=%.4f patched_vs=%llu patched_fs=%llu gs_ok=%llu gs_fail=%llu\n",
         g_ws_active ? 1 : 0, g_vfbo_w, g_vfbo_h, g_ws_off_px, (double)g_ws_k,
-        (unsigned long long)g_ws_patched_vs, (unsigned long long)g_ws_patched_fs);
+        (unsigned long long)g_ws_patched_vs, (unsigned long long)g_ws_patched_fs,
+        (unsigned long long)g_ws_gs_ok, (unsigned long long)g_ws_gs_fail);
     uint64_t astc_calls = 0, astc_ns = 0;
     if (g_ncomp_fmts == 0) {
         LOG("[gl] SUMMARY compressed_tex: none\n");
@@ -1514,6 +1522,7 @@ static void hle_glActiveTexture(Cpu *c) {
 }
 static void hle_glAttachShader(Cpu *c) {
     GLuint p = U32(0), s = U32(1);
+    if (p < WS_SHADER_IDS && s < WS_SHADER_IDS && g_shader_stage[s] == 1) g_prog_vs[p] = s;
     g_gl.p_glAttachShader(p, s);
     gl_trace_on_attach_shader(p, s);
 }
@@ -1744,7 +1753,20 @@ static void hle_glShaderSource(Cpu *c) {
                 }
                 full[p] = 0;
                 size_t out_len = 0;
-                char *patched = yw_ws_patch_shader(full, p, stage == 1, &out_len);
+                char *patched = NULL;
+                if (stage == 1) {
+                    char *gs = NULL;
+                    patched = yw_ws_patch_vertex_gs(full, p, &out_len, &gs);
+                    if (patched) {
+                        size_t fb_len = 0;
+                        free(g_vs_gs_src[shader]);
+                        free(g_vs_fallback_src[shader]);
+                        g_vs_gs_src[shader] = gs;
+                        g_vs_fallback_src[shader] = yw_ws_patch_shader(full, p, true, &fb_len);
+                        g_vs_gs[shader] = 0;
+                    }
+                }
+                if (!patched) patched = yw_ws_patch_shader(full, p, stage == 1, &out_len);
                 free(full);
                 if (patched) {
                     if (stage == 1) g_ws_patched_vs++;
@@ -2179,9 +2201,43 @@ static void hle_glGetUniformLocation(Cpu *c) {
     c->x[0] = (uint64_t)(uint32_t)g_gl.p_glGetUniformLocation(U32(0), (const GLchar *)CPTR(1));
 }
 
+static void ws_attach_geometry_shader(GLuint prog) {
+    GLuint vs = prog < WS_SHADER_IDS ? g_prog_vs[prog] : 0;
+    if (!vs || !g_vs_gs_src[vs]) return;
+    if (!g_vs_gs[vs]) {
+        GLuint gs = g_gl.p_glCreateShader(0x8DD9 /*GL_GEOMETRY_SHADER*/);
+        const GLchar *s = g_vs_gs_src[vs];
+        GLint ok = 0;
+        if (gs) {
+            g_gl.p_glShaderSource(gs, 1, &s, NULL);
+            g_gl.p_glCompileShader(gs);
+            g_gl.p_glGetShaderiv(gs, GL_COMPILE_STATUS, &ok);
+        }
+        if (!ok) {
+            char info[1024] = "";
+            if (gs && g_gl.p_glGetShaderInfoLog) g_gl.p_glGetShaderInfoLog(gs, sizeof info - 1, NULL, info);
+            LOG("[gl] widescreen: geometry shader for vs #%u failed, per-vertex fallback: %s\n", vs, info);
+            if (gs && g_gl.p_glDeleteShader) g_gl.p_glDeleteShader(gs);
+            g_ws_gs_fail++;
+            free(g_vs_gs_src[vs]);
+            g_vs_gs_src[vs] = NULL;
+            if (g_vs_fallback_src[vs]) {  // re-compile the vertex shader without renamed outputs
+                const GLchar *fs = g_vs_fallback_src[vs];
+                g_gl.p_glShaderSource(vs, 1, &fs, NULL);
+                g_gl.p_glCompileShader(vs);
+            }
+            return;
+        }
+        g_vs_gs[vs] = gs;
+        g_ws_gs_ok++;
+    }
+    g_gl.p_glAttachShader(prog, g_vs_gs[vs]);
+}
+
 static void hle_glLinkProgram(Cpu *c) {
     GLuint prog = U32(0);
     invalidate_atest_cache(prog);
+    ws_attach_geometry_shader(prog);
     g_gl.p_glLinkProgram(prog);
     if (g_gl.p_glGetProgramiv) {
         GLint ok = 0;

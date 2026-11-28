@@ -19,3 +19,9 @@
 // except vertices already on the left/right screen edge, which stay on the (now wider) edge so
 // full-screen backgrounds and fades keep covering the whole frame.
 char *yw_ws_patch_shader(const char *src, size_t len, bool is_vertex, size_t *out_len);
+
+// Preferred vertex path: returns the vertex shader with its outputs renamed plus (in *gs_out, malloc'd)
+// a geometry shader that applies the widescreen transform per triangle and re-emits the outputs under
+// their original names. Full-screen-wide 2D triangles stay stretched; other 2D and all perspective
+// triangles are compressed. NULL when the shader can't be handled (use yw_ws_patch_shader instead).
+char *yw_ws_patch_vertex_gs(const char *src, size_t len, size_t *out_len, char **gs_out);

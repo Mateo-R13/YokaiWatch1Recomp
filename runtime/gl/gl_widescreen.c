@@ -97,6 +97,159 @@ static char *patch_vertex(const char *src, size_t len, size_t *out_len) {
     return b.p;
 }
 
+// ---- Geometry-shader variant: decide per triangle instead of per vertex.
+// The vertex shader's outputs are renamed (yw_v_<name>) and a generated geometry shader re-emits them
+// under their original names, so the fragment shader is untouched. The geometry shader sees whole
+// triangles: perspective ones are compressed (Hor+); 2D ones spanning the full screen width (fades,
+// backgrounds, bars) stay stretched to the widened edges; every other 2D triangle (UI, portraits) is
+// compressed into the centred 16:9 layout.
+typedef struct {
+    char decl[128];  // type with qualifiers, e.g. "mediump vec4"
+    char name[64];
+    char array[16];  // "[3]" or ""
+} Varying;
+
+static bool is_ident(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+// Parses global `varying ...;` / `out ...;` declarations (one per line, at line start).
+static int parse_varyings(const char *src, size_t len, Varying *out, int cap) {
+    int n = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t ls = i;
+        while (i < len && src[i] != '\n') i++;
+        size_t le = i;
+        i++;
+        size_t p = ls;
+        while (p < le && (src[p] == ' ' || src[p] == '\t')) p++;
+        size_t kw = 0;
+        if (le - p > 8 && memcmp(src + p, "varying", 7) == 0 && !is_ident(src[p + 7])) kw = 7;
+        else if (le - p > 4 && memcmp(src + p, "out", 3) == 0 && !is_ident(src[p + 3])) kw = 3;
+        if (!kw) continue;
+        const char *semi = memchr(src + p, ';', le - p);
+        if (!semi) continue;
+        size_t ds = p + kw, de = (size_t)(semi - src);
+        if (memchr(src + ds, '(', de - ds) || memchr(src + ds, '=', de - ds) || memchr(src + ds, ',', de - ds)) continue;
+        while (de > ds && isspace((unsigned char)src[de - 1])) de--;
+        // optional array suffix
+        size_t as = de;
+        if (de > ds && src[de - 1] == ']') {
+            while (as > ds && src[as - 1] != '[') as--;
+            if (as == ds) continue;
+            as--;
+        }
+        size_t ne = as;
+        while (ne > ds && isspace((unsigned char)src[ne - 1])) ne--;
+        size_t nb = ne;
+        while (nb > ds && is_ident(src[nb - 1])) nb--;
+        if (nb == ne || n >= cap) return -1;
+        size_t ts = ds;
+        while (ts < nb && isspace((unsigned char)src[ts])) ts++;
+        size_t te = nb;
+        while (te > ts && isspace((unsigned char)src[te - 1])) te--;
+        if (te <= ts || te - ts >= sizeof out[n].decl || ne - nb >= sizeof out[n].name || de - as >= sizeof out[n].array)
+            return -1;
+        memcpy(out[n].decl, src + ts, te - ts);
+        out[n].decl[te - ts] = 0;
+        memcpy(out[n].name, src + nb, ne - nb);
+        out[n].name[ne - nb] = 0;
+        memcpy(out[n].array, src + as, de - as);
+        out[n].array[de - as] = 0;
+        n++;
+    }
+    return n;
+}
+
+// Copies src with every whole-word occurrence of the varyings' names prefixed by "yw_v_".
+static bool rename_varyings(Buf *b, const char *src, size_t len, const Varying *v, int n) {
+    size_t i = 0;
+    while (i < len) {
+        if (is_ident(src[i]) && (i == 0 || !is_ident(src[i - 1]))) {
+            size_t e = i;
+            while (e < len && is_ident(src[e])) e++;
+            bool hit = false;
+            for (int k = 0; k < n && !hit; k++)
+                hit = strlen(v[k].name) == e - i && memcmp(v[k].name, src + i, e - i) == 0;
+            if (hit && !buf_puts(b, "yw_v_")) return false;
+            if (!buf_put(b, src + i, e - i)) return false;
+            i = e;
+        } else {
+            if (!buf_put(b, src + i, 1)) return false;
+            i++;
+        }
+    }
+    return true;
+}
+
+static char *patch_vertex_gs(const char *src, size_t len, size_t *out_len, char **gs_out) {
+    if (!find_n(src, len, "gl_Position")) return NULL;
+    if (find_n(src, len, "gl_PointSize") || find_n(src, len, "gl_ClipDistance")) return NULL;
+    Varying v[32];
+    int n = parse_varyings(src, len, v, 32);
+    if (n < 0) return NULL;
+    bool has_prj = find_n(src, len, "unf_vtx_cmr_prj[3]") != NULL;
+
+    Buf r = {0};
+    if (!rename_varyings(&r, src, len, v, n)) { free(r.p); return NULL; }
+    size_t main_at = find_main_name(r.p, r.n);
+    size_t decl_at = after_version_line(r.p, r.n);
+    if (main_at == (size_t)-1 || decl_at > main_at) { free(r.p); return NULL; }
+
+    Buf b = {0};
+    bool ok = buf_put(&b, r.p, decl_at) && buf_puts(&b, "out float yw_persp_v;\n") &&
+              buf_put(&b, r.p + decl_at, main_at - decl_at) && buf_puts(&b, "yw_guest_main") &&
+              buf_put(&b, r.p + main_at + 4, r.n - main_at - 4) &&
+              buf_puts(&b, "\nvoid main()\n{\n    yw_guest_main();\n") &&
+              buf_puts(&b, has_prj ? "    yw_persp_v = abs(unf_vtx_cmr_prj[3].z) > 1e-6 ? 1.0 : 0.0;\n}\n"
+                                   : "    yw_persp_v = 0.0;\n}\n");
+    free(r.p);
+
+    Buf g = {0};
+    ok = ok && buf_puts(&g, "#version 450\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\n"
+                            "uniform vec4 " YW_WS_UNIFORM ";\nin float yw_persp_v[];\n");
+    for (int k = 0; ok && k < n; k++) {
+        ok = buf_puts(&g, "in ") && buf_puts(&g, v[k].decl) && buf_puts(&g, " yw_v_") && buf_puts(&g, v[k].name) &&
+             buf_puts(&g, "[]") && buf_puts(&g, v[k].array) && buf_puts(&g, ";\nout ") && buf_puts(&g, v[k].decl) &&
+             buf_puts(&g, " ") && buf_puts(&g, v[k].name) && buf_puts(&g, v[k].array) && buf_puts(&g, ";\n");
+    }
+    ok = ok && buf_puts(&g,
+                        "void main()\n{\n"
+                        "    float k = " YW_WS_UNIFORM ".x;\n"
+                        "    bool squeeze = k != 1.0;\n"
+                        "    if (squeeze && yw_persp_v[0] < 0.5) {\n"
+                        "        float mn = 1e30, mx = -1e30;\n"
+                        "        for (int i = 0; i < 3; i++) {\n"
+                        "            float x = gl_in[i].gl_Position.x / gl_in[i].gl_Position.w;\n"
+                        "            mn = min(mn, x); mx = max(mx, x);\n"
+                        "        }\n"
+                        "        if (mn <= -0.999 && mx >= 0.999) squeeze = false;\n"
+                        "    }\n"
+                        "    for (int i = 0; i < 3; i++) {\n"
+                        "        vec4 p = gl_in[i].gl_Position;\n"
+                        "        if (squeeze) p.x *= k;\n"
+                        "        gl_Position = p;\n");
+    for (int k = 0; ok && k < n; k++)
+        ok = buf_puts(&g, "        ") && buf_puts(&g, v[k].name) && buf_puts(&g, " = yw_v_") && buf_puts(&g, v[k].name) &&
+             buf_puts(&g, "[i];\n");
+    ok = ok && buf_puts(&g, "        EmitVertex();\n    }\n    EndPrimitive();\n}\n");
+    if (!ok) {
+        free(b.p);
+        free(g.p);
+        return NULL;
+    }
+    *out_len = b.n;
+    *gs_out = g.p;
+    return b.p;
+}
+
+char *yw_ws_patch_vertex_gs(const char *src, size_t len, size_t *out_len, char **gs_out) {
+    if (!src || len == 0 || !out_len || !gs_out) return NULL;
+    *gs_out = NULL;
+    const char *nul = memchr(src, 0, len);
+    if (nul) len = (size_t)(nul - src);
+    return patch_vertex_gs(src, len, out_len, gs_out);
+}
+
 static char *patch_fragment(const char *src, size_t len, size_t *out_len) {
     static const char k_pat[] = "gl_FragCoord.xy";
     static const char k_rep[] = "((gl_FragCoord.xy - " YW_FC_UNIFORM ".xy) * " YW_FC_UNIFORM ".zw)";
