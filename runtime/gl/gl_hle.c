@@ -792,9 +792,37 @@ static bool fbo_is_scaled_locked(GLuint fbo) {
 }
 
 static void fbo_canvasify(GLuint fbo);
+
+// A pure render-target 2048x2048 RGBA texture attached as COLOR0 becomes a canvas: re-allocated at canvas size.
+static void fbo_promote_canvas_color(GLuint fbo, GLenum attachment, bool is_rbo, GLuint obj_id) {
+    if (is_rbo || attachment != GL_COLOR_ATTACHMENT0 || !obj_id) return;
+    GLenum ifmt = 0, efmt = 0, etype = 0;
+    bool promote = false;
+    pthread_mutex_lock(&g_gl_lock);
+    ObjDimSlot *o = obj_dim_find_locked(g_tex_dims, obj_id);
+    if (o && !o->canvas && !o->has_data && is_canvas_alloc(o->w, o->h, o->fmt, false)) {
+        o->canvas = true;
+        o->scaled = g_res_scale_pct > 100;
+        ifmt = o->fmt;
+        efmt = o->ext_fmt;
+        etype = o->ext_type;
+        promote = true;
+    }
+    pthread_mutex_unlock(&g_gl_lock);
+    if (!promote) return;
+    GLint prev = 0;
+    g_gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+    g_gl.p_glBindTexture(GL_TEXTURE_2D, obj_id);
+    g_gl.p_glTexImage2D(GL_TEXTURE_2D, 0, (GLint)ifmt, g_canvas_w, g_canvas_h, 0, efmt, etype, NULL);
+    g_gl.p_glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+    g_canvas_allocs++;
+    LOG("[gl] canvas: render target tex #%u (fbo %u) -> %dx%d\n", obj_id, fbo, g_canvas_w, g_canvas_h);
+}
+
 static void record_offscreen_fbo(GLenum target, GLenum attachment, bool is_rbo, GLuint obj_id) {
     GLuint fbo = (target == GL_READ_FRAMEBUFFER) ? g_guest_read_fbo : g_guest_draw_fbo;
     if (fbo == 0) return;
+    fbo_promote_canvas_color(fbo, attachment, is_rbo, obj_id);
     if (!obj_id) {
         pthread_mutex_lock(&g_gl_lock);
         fbo_d24s8_set_locked(fbo, attachment, false);
@@ -2213,12 +2241,8 @@ static void hle_glRenderbufferStorage(Cpu *c) {
     GLsizei real_w = w, real_h = h;
     GLuint rbo = 0;
     if (target == GL_RENDERBUFFER && w > 0 && h > 0) {
-        bool canvas = is_canvas_alloc(w, h, fmt, true);
-        if (canvas) {
-            scaled = g_res_scale_pct > 100;
-            real_w = g_canvas_w;
-            real_h = g_canvas_h;
-        } else if (g_res_scale_pct > 100 && is_16_9_rt_dims(w, h)) {
+        const bool canvas = false;  // (resized with its canvas framebuffer: fbo_canvasify)
+        if (g_res_scale_pct > 100 && is_16_9_rt_dims(w, h)) {
             scaled = true;
             real_w = (GLsizei)(((int64_t)w * g_res_scale_pct) / 100);
             real_h = (GLsizei)(((int64_t)h * g_res_scale_pct) / 100);
@@ -2309,13 +2333,11 @@ static void hle_glTexImage2D(Cpu *c) {
     GLuint tex_id = 0;
     if (target == GL_TEXTURE_2D && level == 0 && w > 0 && h > 0) {
         // Scale 16:9 offscreen render target textures (pixels == NULL); exclude movie uploads (pixels != NULL), UI, and 2048x2048 shadows.
-        bool canvas = pixels == NULL && is_canvas_alloc(w, h, (GLenum)int_fmt, false);
-        if (canvas) {
-            scaled = g_res_scale_pct > 100;
-            real_w = g_canvas_w;
-            real_h = g_canvas_h;
-            g_canvas_allocs++;
-        } else if (g_res_scale_pct > 100 && pixels == NULL && is_16_9_rt_dims(w, h)) {
+        // 2048x2048 RGBA textures are only promoted to canvas size when attached as a render target
+        // (fbo_promote_canvas_color): the game also allocates its character / model texture atlases at that
+        // size with NULL pixels and fills them with glTexSubImage2D.
+        const bool canvas = false;
+        if (g_res_scale_pct > 100 && pixels == NULL && is_16_9_rt_dims(w, h)) {
             scaled = true;
             real_w = (GLsizei)(((int64_t)w * g_res_scale_pct) / 100);
             real_h = (GLsizei)(((int64_t)h * g_res_scale_pct) / 100);
@@ -2340,6 +2362,12 @@ static void hle_glTexParameterf(Cpu *c) { g_gl.p_glTexParameterf(U32(0), U32(1),
 static void hle_glTexParameterfv(Cpu *c) { g_gl.p_glTexParameterfv(U32(0), U32(1), (const GLfloat *)CPTR(2)); }
 static void hle_glTexParameteri(Cpu *c) { g_gl.p_glTexParameteri(U32(0), U32(1), I32(2)); }
 static void hle_glTexSubImage2D(Cpu *c) {
+    if (STK_PTR(0) && U32(0) == GL_TEXTURE_2D) {
+        pthread_mutex_lock(&g_gl_lock);
+        ObjDimSlot *o = obj_dim_find_locked(g_tex_dims, g_cur_tex2d);
+        if (o) o->has_data = true;  // a texture atlas, never a canvas
+        pthread_mutex_unlock(&g_gl_lock);
+    }
     g_gl.p_glTexSubImage2D(U32(0), I32(1), I32(2), I32(3), I32(4), I32(5), U32(6), U32(7), STK_PTR(0));
 }
 
@@ -2390,6 +2418,19 @@ static void hle_glViewport(Cpu *c) {
     g_guest_vp_set = true;
     ws_map_rect(g_guest_draw_fbo, true, &x, &y, &w, &h, &scale_cur);
     g_ws_vp_full = ws_is_full_guest_rect(gx, gy, gw, gh);
+    if (g_guest_draw_fbo != 0 && !g_ws_vp_full && ws_is_pillar_fbo(g_guest_draw_fbo)) {
+        static struct { GLuint f; GLint r[4]; } seen[64];
+        static int nseen;
+        bool found = false;
+        for (int i = 0; i < nseen && !found; i++)
+            found = seen[i].f == g_guest_draw_fbo && seen[i].r[0] == gx && seen[i].r[1] == gy && seen[i].r[2] == gw && seen[i].r[3] == gh;
+        if (!found && nseen < 64) {
+            seen[nseen].f = g_guest_draw_fbo;
+            seen[nseen].r[0] = gx; seen[nseen].r[1] = gy; seen[nseen].r[2] = gw; seen[nseen].r[3] = gh;
+            nseen++;
+            LOG("[canvas-use] partial viewport fbo %u (%d,%d %dx%d) -> host (%d,%d %dx%d)\n", g_guest_draw_fbo, gx, gy, gw, gh, x, y, w, h);
+        }
+    }
     g_gl.p_glViewport(x, y, w, h);
     gl_trace_log_viewport(gx, gy, gw, gh, x, y, w, h, scale_cur, g_guest_draw_fbo, trace_poll_err());
 }

@@ -82,7 +82,11 @@ static char *patch_vertex(const char *src, size_t len, size_t *out_len) {
         ok = buf_puts(&b, "        bool yw_persp = false;\n");
     }
     ok = ok && buf_puts(&b,
-                        "        if (yw_persp || abs(gl_Position.x) < 0.999 * abs(gl_Position.w))\n"
+                        // Only exact full-screen corners stay on the widened edge (backgrounds, fades);
+                        // edge-anchored UI (dialogue portraits) is compressed with the rest of its layout.
+                        "        vec2 yw_n = gl_Position.xy / gl_Position.w;\n"
+                        "        bool yw_corner = abs(abs(yw_n.x) - 1.0) < 0.002 && abs(abs(yw_n.y) - 1.0) < 0.002;\n"
+                        "        if (yw_persp || !yw_corner)\n"
                         "            gl_Position.x *= " YW_WS_UNIFORM ".x;\n"
                         "    }\n}\n");
     if (!ok) {
