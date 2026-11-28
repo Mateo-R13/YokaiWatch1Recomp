@@ -460,6 +460,11 @@ static void tab_display(float scale) {
                    ui_tr(STR_OPT_RES_SCALE_DESC), true)) {
         settings_save();
     }
+    const char *ws_opts[N_WIDESCREEN] = {ui_tr(STR_WIDESCREEN_OFF), ui_tr(STR_WIDESCREEN_AUTO)};
+    if (opt_choice(ui_tr(STR_OPT_WIDESCREEN), &g_settings.widescreen, ws_opts, N_WIDESCREEN, WIDESCREEN_OFF,
+                   ui_tr(STR_OPT_WIDESCREEN_DESC), true)) {
+        settings_save();
+    }
     const char *aniso_opts[N_ANISO] = {ui_tr(STR_ANISO_OFF), "2x", "4x", "8x", "16x"};
     if (opt_choice(ui_tr(STR_OPT_ANISO), &g_settings.anisotropy, aniso_opts, N_ANISO, ANISO_16X,
                    ui_tr(STR_OPT_ANISO_DESC), true)) {

@@ -339,6 +339,10 @@ static const Entry k_table[STR_COUNT] = {
     {"各向异性过滤", "各向異性過濾", "Anisotropic Filtering", "異方性フィルタリング", "이방성 필터링"},
     {"关闭", "關閉", "Off", "オフ", "끄기"},
     {"让斜视角下的地面与墙面纹理保持清晰；性能开销极低，对新加载的纹理生效。", "讓斜視角下的地面與牆面紋理保持清晰；效能開銷極低，對新載入的紋理生效。", "Keeps ground and wall textures sharp at oblique angles; negligible cost, applies to newly loaded textures.", "斜めから見た地面や壁のテクスチャを鮮明に保ちます。負荷はごくわずかで、新しく読み込まれたテクスチャに適用されます。", "비스듬한 각도의 바닥·벽 텍스처를 선명하게 유지합니다. 부하가 거의 없으며 새로 불러온 텍스처에 적용됩니다."},
+    {"超宽屏（需重启）", "超寬螢幕（需重啟）", "Ultrawide (Restart)", "ウルトラワイド (再起動で反映)", "울트라와이드 (재시작 필요)"},
+    {"关闭（16:9）", "關閉（16:9）", "Off (16:9)", "オフ (16:9)", "끄기 (16:9)"},
+    {"自动（匹配窗口）", "自動（匹配視窗）", "Auto (Match Window)", "自動 (ウィンドウに合わせる)", "자동 (창에 맞춤)"},
+    {"窗口宽于 16:9（如 21:9、32:9）时扩展 3D 视野（Hor+），界面保持居中 16:9；画面边缘可能出现物体突然出现。", "視窗寬於 16:9（如 21:9、32:9）時擴展 3D 視野（Hor+），介面保持置中 16:9；畫面邊緣可能出現物體突然出現。", "On windows wider than 16:9 (21:9, 32:9) widens the 3D field of view (Hor+) and keeps the UI as a centred 16:9 layout; objects may pop in at the far edges. Requires restart.", "16:9 より横長のウィンドウ (21:9、32:9) で 3D の視野を広げ (Hor+)、UI は中央の 16:9 に保ちます。画面端でオブジェクトが突然現れることがあります。再起動後に反映されます。", "16:9보다 넓은 창(21:9, 32:9)에서 3D 시야를 넓히고(Hor+) UI는 중앙 16:9로 유지합니다. 화면 가장자리에서 물체가 갑자기 나타날 수 있습니다. 재시작 시 적용됩니다."},
 };
 
 static_assert(sizeof(k_table) / sizeof(k_table[0]) == STR_COUNT, "k_table must match UiStr count");

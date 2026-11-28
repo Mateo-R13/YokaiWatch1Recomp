@@ -281,6 +281,31 @@
       "advanced": false
     },
     {
+      "id": "widescreen",
+      "label": "Ultrawide (Hor+)",
+      "group": "Display",
+      "help": "On windows wider than 16:9 (21:9, 32:9) widens the 3D field of view and keeps the UI as a centred 16:9 layout. Objects may pop in at the far edges.",
+      "choices": [
+        {
+          "label": "Off (16:9)",
+          "set": {
+            "widescreen": "off"
+          }
+        },
+        {
+          "label": "Auto (match window)",
+          "set": {
+            "widescreen": "auto"
+          }
+        }
+      ],
+      "defaults": {
+        "widescreen": "off"
+      },
+      "in": "main",
+      "advanced": false
+    },
+    {
       "id": "anisotropy",
       "label": "Anisotropic filtering",
       "group": "Display",

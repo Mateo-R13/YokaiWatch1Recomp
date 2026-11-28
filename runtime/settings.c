@@ -55,6 +55,7 @@ Settings g_settings = {
     .output_res = OUT_RES_AUTO,
     .res_scale = RES_SCALE_1X,
     .anisotropy = ANISO_16X,
+    .widescreen = WIDESCREEN_OFF,
     .aspect_mode = ASPECT_MODE_LOCK_16_9,
     .vsync_mode = VSYNC_MAILBOX,
     .fps_mode = FPS_MODE_60,
@@ -213,6 +214,7 @@ static const char *const k_window_modes[] = {"windowed", "borderless", "exclusiv
 static const char *const k_output_res[] = {"auto", "720p", "1080p", "1440p", "4k"};
 static const char *const k_res_scales[] = {"1x", "1.5x", "2x", "3x", "4x"};
 static const char *const k_aniso_modes[] = {"off", "2x", "4x", "8x", "16x"};
+static const char *const k_widescreen_modes[] = {"off", "auto"};
 static const char *const k_aspect_modes[] = {"16:9", "stretch"};
 static const char *const k_vsync_modes[] = {"mailbox", "fifo", "immediate"};
 static const char *const k_hud_modes[] = {"off", "fps", "detailed"};
@@ -283,6 +285,7 @@ void settings_load(void) {
             else if (!strcmp(val, "4x") || !strcmp(val, "400")) g_settings.res_scale = RES_SCALE_4X;
             else g_settings.res_scale = parse_choice(val, k_res_scales, N_RES_SCALES, RES_SCALE_1X);
         }
+        else if (!strcmp(key, "widescreen")) g_settings.widescreen = parse_choice(val, k_widescreen_modes, N_WIDESCREEN, WIDESCREEN_OFF);
         else if (!strcmp(key, "anisotropy")) g_settings.anisotropy = parse_choice(val, k_aniso_modes, N_ANISO, ANISO_16X);
         else if (!strcmp(key, "aspect_mode")) g_settings.aspect_mode = parse_choice(val, k_aspect_modes, 2, ASPECT_MODE_LOCK_16_9);
         else if (!strcmp(key, "vsync_mode")) g_settings.vsync_mode = parse_choice(val, k_vsync_modes, 3, VSYNC_MAILBOX);
@@ -377,6 +380,7 @@ void settings_save(void) {
     fprintf(f, "fullscreen = %d\n", g_settings.window_mode != WIN_WINDOWED ? 1 : 0);
     fprintf(f, "output_res = %s\n", k_output_res[clamp_int(g_settings.output_res, 0, 4)]);
     fprintf(f, "res_scale = %s\n", k_res_scales[clamp_int(g_settings.res_scale, 0, N_RES_SCALES - 1)]);
+    fprintf(f, "widescreen = %s\n", k_widescreen_modes[clamp_int(g_settings.widescreen, 0, N_WIDESCREEN - 1)]);
     fprintf(f, "anisotropy = %s\n", k_aniso_modes[clamp_int(g_settings.anisotropy, 0, N_ANISO - 1)]);
     fprintf(f, "aspect_mode = %s\n", k_aspect_modes[clamp_int(g_settings.aspect_mode, 0, 1)]);
     fprintf(f, "vsync_mode = %s\n", k_vsync_modes[clamp_int(g_settings.vsync_mode, 0, 2)]);

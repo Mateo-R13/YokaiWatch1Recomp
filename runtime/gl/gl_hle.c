@@ -17,6 +17,7 @@
 #include "gl_downscale.h"
 #include "gl_imgui.h"
 #include "gl_trace.h"
+#include "gl_widescreen.h"
 
 extern void ipc_get_telemetry(uint64_t *svc_misses_out, uint64_t *stub_cmds_out, uint64_t *am_cmds_out,
                               char *svcs_buf, size_t svcs_cap);
@@ -453,15 +454,22 @@ typedef struct {
     GLenum fmt;
     GLsizei w, h;
     bool scaled;
+    bool canvas;  // the game's 2048x2048 RGBA8 / D24S8 main render canvas (see is_canvas_alloc)
+    bool has_data;            // texture: level 0 was uploaded with pixels (not a pure render target)
+    GLenum ext_fmt, ext_type; // texture: glTexImage2D format / type (to re-allocate at canvas size)
     bool used;
 } ObjDimSlot;
 static ObjDimSlot g_tex_dims[OBJ_DIM_CAP];
 static ObjDimSlot g_rbo_dims[OBJ_DIM_CAP];
 static GLuint g_cur_tex2d, g_cur_rbo;
 
+#define FBO_ATT_SLOTS 7  // COLOR0..3, DEPTH, STENCIL, DEPTH_STENCIL
 typedef struct {
     GLuint fbo;
     bool scaled;
+    bool canvas;
+    GLuint att_id[FBO_ATT_SLOTS];
+    bool att_rbo[FBO_ATT_SLOTS];
     bool depth_d24s8;
     bool stencil_d24s8;
     bool depth_stencil_d24s8;
@@ -517,6 +525,47 @@ static GLuint g_vfbo_depth;
 static GLuint g_guest_draw_fbo;
 static GLuint g_guest_read_fbo;
 
+// Widescreen (Hor+): the virtual default framebuffer takes the window's aspect ratio. The guest's
+// 1920x1080 frame maps to a centred "pillar" [g_ws_off_px, g_ws_off_px + 1920*scale); full-screen
+// draws use the whole width and the patched vertex shaders compress clip-space x by g_ws_k
+// (runtime/gl/gl_widescreen.c), revealing the scene beyond the original 16:9 frustum at the sides.
+static bool g_ws_active;
+static int g_ws_off_px;
+static float g_ws_k = 1.0f;
+static bool g_ws_vp_full = true;  // last guest viewport on the default framebuffer covered the whole screen
+// Last guest viewport / scissor (re-mapped whenever the draw framebuffer changes)
+static GLint g_guest_vp[4] = {0, 0, VFBO_BASE_W, VFBO_BASE_H};
+static GLint g_guest_sc[4] = {0, 0, VFBO_BASE_W, VFBO_BASE_H};
+static bool g_guest_vp_set, g_guest_sc_set;
+
+// Shader stage per shader id (patched sources) and per-program injected uniform state
+#define WS_SHADER_IDS 16384
+static uint8_t g_shader_stage[WS_SHADER_IDS];  // 1 = vertex, 2 = fragment
+#define WS_PROG_CAP 1024
+typedef struct {
+    GLuint prog;
+    GLint loc_ws, loc_fc;
+    float ws_x;
+    float fc[4];
+    bool used;
+} WsProg;
+static WsProg g_ws_progs[WS_PROG_CAP];
+static uint64_t g_ws_patched_vs, g_ws_patched_fs;
+
+// The game draws its 3D scene and UI into a 2048x2048 RGBA8 texture (+ 2048x2048 D24S8 renderbuffer)
+// with a 1920x1080 viewport, then copies it to the default framebuffer with one full-screen quad
+// sampling UVs [0, 1920/2048] x [0, 1080/2048]. That canvas, not the default framebuffer, sets the 3D
+// resolution, so it gets the same treatment as the virtual framebuffer: res_scale, and in widescreen a
+// width of virtual_w * 2048/1920 so the game's own composite UVs land exactly on the widened image.
+#define CANVAS_DIM 2048
+static int g_canvas_w = CANVAS_DIM, g_canvas_h = CANVAS_DIM;
+static uint64_t g_canvas_allocs;
+static bool is_canvas_alloc(GLsizei w, GLsizei h, GLenum fmt, bool is_rbo) {
+    if (w != CANVAS_DIM || h != CANVAS_DIM) return false;
+    if (is_rbo) return fmt == 0x88F0 /*GL_DEPTH24_STENCIL8*/ || fmt == 0x84F9 /*GL_DEPTH_STENCIL*/;
+    return fmt == 0x1908 /*GL_RGBA*/ || fmt == 0x8058 /*GL_RGBA8*/;
+}
+
 // Minification filters requested by the game (NEAREST, LINEAR, 4x *_MIPMAP_*) & anisotropy applications
 static uint64_t g_minf_counts[6];
 static uint64_t g_aniso_applied;
@@ -554,7 +603,7 @@ static int resolve_configured_res_scale_pct(void) {
     }
 }
 
-static void obj_dim_set_locked(ObjDimSlot *tab, GLuint id, GLenum fmt, GLsizei w, GLsizei h, bool scaled) {
+static void obj_dim_set_locked(ObjDimSlot *tab, GLuint id, GLenum fmt, GLsizei w, GLsizei h, bool scaled, bool canvas) {
     if (!id || w <= 0 || h <= 0) return;
     uint32_t idx = (uint32_t)(id * 2654435761u) & (OBJ_DIM_CAP - 1);
     for (uint32_t i = 0; i < OBJ_DIM_CAP; i++) {
@@ -565,10 +614,33 @@ static void obj_dim_set_locked(ObjDimSlot *tab, GLuint id, GLenum fmt, GLsizei w
             s->w = w;
             s->h = h;
             s->scaled = scaled;
+            s->canvas = canvas;
             s->used = true;
             return;
         }
     }
+}
+
+static ObjDimSlot *obj_dim_find_locked(ObjDimSlot *tab, GLuint id) {
+    if (!id) return NULL;
+    uint32_t idx = (uint32_t)(id * 2654435761u) & (OBJ_DIM_CAP - 1);
+    for (uint32_t i = 0; i < OBJ_DIM_CAP; i++) {
+        ObjDimSlot *s = &tab[(idx + i) & (OBJ_DIM_CAP - 1)];
+        if (!s->used) return NULL;
+        if (s->id == id) return s;
+    }
+    return NULL;
+}
+
+static bool obj_dim_is_canvas_locked(const ObjDimSlot *tab, GLuint id) {
+    if (!id) return false;
+    uint32_t idx = (uint32_t)(id * 2654435761u) & (OBJ_DIM_CAP - 1);
+    for (uint32_t i = 0; i < OBJ_DIM_CAP; i++) {
+        const ObjDimSlot *s = &tab[(idx + i) & (OBJ_DIM_CAP - 1)];
+        if (!s->used) return false;
+        if (s->id == id) return s->canvas;
+    }
+    return false;
 }
 
 static bool obj_dim_get_locked(const ObjDimSlot *tab, GLuint id, GLenum *fmt_out, GLsizei *w_out, GLsizei *h_out,
@@ -615,6 +687,7 @@ static void fbo_scale_clear_locked(GLuint fbo) {
         if (!s->used) return;
         if (s->fbo == fbo) {
             s->scaled = false;
+            s->canvas = false;
             s->depth_d24s8 = false;
             s->stencil_d24s8 = false;
             s->depth_stencil_d24s8 = false;
@@ -700,6 +773,17 @@ static bool lens_mask_atest_suppress_begin(GLint *en_loc_out) {
     return false;
 }
 
+static bool fbo_is_canvas_locked(GLuint fbo) {
+    if (!fbo) return false;
+    uint32_t idx = (uint32_t)(fbo * 2654435761u) & (OBJ_DIM_CAP - 1);
+    for (uint32_t i = 0; i < OBJ_DIM_CAP; i++) {
+        const FboScaleSlot *s = &g_fbo_scales[(idx + i) & (OBJ_DIM_CAP - 1)];
+        if (!s->used) return false;
+        if (s->fbo == fbo) return s->canvas;
+    }
+    return false;
+}
+
 static bool fbo_is_scaled_locked(GLuint fbo) {
     if (fbo == 0) return g_res_scale_pct > 100;
     uint32_t idx = (uint32_t)(fbo * 2654435761u) & (OBJ_DIM_CAP - 1);
@@ -711,6 +795,7 @@ static bool fbo_is_scaled_locked(GLuint fbo) {
     return false;
 }
 
+static void fbo_canvasify(GLuint fbo);
 static void record_offscreen_fbo(GLenum target, GLenum attachment, bool is_rbo, GLuint obj_id) {
     GLuint fbo = (target == GL_READ_FRAMEBUFFER) ? g_guest_read_fbo : g_guest_draw_fbo;
     if (fbo == 0) return;
@@ -728,6 +813,28 @@ static void record_offscreen_fbo(GLenum target, GLenum attachment, bool is_rbo, 
         bool is_d24s8 = (fmt == GL_DEPTH24_STENCIL8 || fmt == GL_DEPTH_STENCIL);
         fbo_d24s8_set_locked(fbo, attachment, is_d24s8);
         fbo_scale_set_locked(fbo, obj_scaled);
+        {
+            int ai = (attachment >= GL_COLOR_ATTACHMENT0 && attachment < GL_COLOR_ATTACHMENT0 + 4)
+                         ? (int)(attachment - GL_COLOR_ATTACHMENT0)
+                         : attachment == GL_DEPTH_ATTACHMENT ? 4
+                         : attachment == GL_STENCIL_ATTACHMENT ? 5
+                         : attachment == GL_DEPTH_STENCIL_ATTACHMENT ? 6 : -1;
+            uint32_t ci = (uint32_t)(fbo * 2654435761u) & (OBJ_DIM_CAP - 1);
+            for (uint32_t i = 0; ai >= 0 && i < OBJ_DIM_CAP; i++) {
+                FboScaleSlot *s = &g_fbo_scales[(ci + i) & (OBJ_DIM_CAP - 1)];
+                if (!s->used) break;
+                if (s->fbo == fbo) { s->att_id[ai] = obj_id; s->att_rbo[ai] = is_rbo; break; }
+            }
+        }
+        if (attachment == GL_COLOR_ATTACHMENT0) {
+            bool canvas = obj_dim_is_canvas_locked(is_rbo ? g_rbo_dims : g_tex_dims, obj_id);
+            uint32_t ci = (uint32_t)(fbo * 2654435761u) & (OBJ_DIM_CAP - 1);
+            for (uint32_t i = 0; i < OBJ_DIM_CAP; i++) {
+                FboScaleSlot *s = &g_fbo_scales[(ci + i) & (OBJ_DIM_CAP - 1)];
+                if (!s->used) break;
+                if (s->fbo == fbo) { s->canvas = canvas; break; }
+            }
+        }
         bool is_new_slot = true;
         for (int i = 0; i < g_nfbo_seen; i++) {
             if (g_fbo_seen[i].fbo == fbo && g_fbo_seen[i].attachment == attachment &&
@@ -769,6 +876,61 @@ static void record_offscreen_fbo(GLenum target, GLenum attachment, bool is_rbo, 
         }
     }
     pthread_mutex_unlock(&g_gl_lock);
+    fbo_canvasify(fbo);
+}
+
+// A framebuffer whose COLOR0 is the canvas renders at canvas size, so every other 2048x2048 render-target
+// attachment (MRT colour, depth textures) must match it: GL clips rendering to the smallest attachment.
+// These are pure render targets (no uploaded pixels), so re-allocating them at the canvas size is safe.
+static uint64_t g_canvas_companions;
+static void fbo_canvasify(GLuint fbo) {
+    GLuint ids[FBO_ATT_SLOTS];
+    bool rbo[FBO_ATT_SLOTS];
+    GLenum ifmt[FBO_ATT_SLOTS], efmt[FBO_ATT_SLOTS], etype[FBO_ATT_SLOTS];
+    int n = 0;
+    pthread_mutex_lock(&g_gl_lock);
+    uint32_t ci = (uint32_t)(fbo * 2654435761u) & (OBJ_DIM_CAP - 1);
+    FboScaleSlot *fs = NULL;
+    for (uint32_t i = 0; i < OBJ_DIM_CAP; i++) {
+        FboScaleSlot *s = &g_fbo_scales[(ci + i) & (OBJ_DIM_CAP - 1)];
+        if (!s->used) break;
+        if (s->fbo == fbo) { fs = s; break; }
+    }
+    if (fs && fs->canvas) {
+        for (int a = 0; a < FBO_ATT_SLOTS; a++) {
+            if (!fs->att_id[a]) continue;
+            ObjDimSlot *o = obj_dim_find_locked(fs->att_rbo[a] ? g_rbo_dims : g_tex_dims, fs->att_id[a]);
+            if (!o || o->canvas || o->w != CANVAS_DIM || o->h != CANVAS_DIM || (!fs->att_rbo[a] && o->has_data)) continue;
+            ids[n] = fs->att_id[a];
+            rbo[n] = fs->att_rbo[a];
+            ifmt[n] = o->fmt;
+            efmt[n] = o->ext_fmt;
+            etype[n] = o->ext_type;
+            o->canvas = true;
+            o->scaled = g_res_scale_pct > 100;
+            n++;
+        }
+        if (n && g_res_scale_pct > 100) fs->scaled = true;
+    }
+    pthread_mutex_unlock(&g_gl_lock);
+    for (int i = 0; i < n; i++) {
+        if (rbo[i]) {
+            GLint prev = 0;
+            g_gl.p_glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev);
+            g_gl.p_glBindRenderbuffer(GL_RENDERBUFFER, ids[i]);
+            g_gl.p_glRenderbufferStorage(GL_RENDERBUFFER, ifmt[i], g_canvas_w, g_canvas_h);
+            g_gl.p_glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev);
+        } else {
+            GLint prev = 0;
+            g_gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+            g_gl.p_glBindTexture(GL_TEXTURE_2D, ids[i]);
+            g_gl.p_glTexImage2D(GL_TEXTURE_2D, 0, (GLint)ifmt[i], g_canvas_w, g_canvas_h, 0, efmt[i], etype[i], NULL);
+            g_gl.p_glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+        }
+        g_canvas_companions++;
+        LOG("[gl] canvas: resized companion %s #%u (fmt 0x%04x) of fbo %u to %dx%d\n", rbo[i] ? "rbo" : "tex", ids[i],
+            (unsigned)ifmt[i], fbo, g_canvas_w, g_canvas_h);
+    }
 }
 
 static void record_viewport_stat(GLsizei w, GLsizei h) {
@@ -832,6 +994,12 @@ RT_ON_RESET(gl_hle_reset) {
     g_vfbo_h = VFBO_BASE_H;
     g_virtual_fbo = g_vfbo_color = g_vfbo_depth = 0;
     gl_downscale_reset();
+    g_ws_active = false;
+    g_ws_off_px = 0;
+    g_ws_k = 1.0f;
+    g_ws_vp_full = true;
+    g_guest_vp_set = g_guest_sc_set = false;
+    memset(g_ws_progs, 0, sizeof g_ws_progs);
     g_guest_draw_fbo = g_guest_read_fbo = 0;
     g_stencil_wmask_front = 0xFFFFFFFFu;
     g_stencil_wmask_back = 0xFFFFFFFFu;
@@ -880,6 +1048,28 @@ void gl_hle_ensure_virtual_fbo(void) {
     g_res_scale_pct = resolve_configured_res_scale_pct();
     g_vfbo_w = (VFBO_BASE_W * g_res_scale_pct) / 100;
     g_vfbo_h = (VFBO_BASE_H * g_res_scale_pct) / 100;
+    g_ws_active = false;
+    g_ws_off_px = 0;
+    g_ws_k = 1.0f;
+    if (g_settings.widescreen == WIDESCREEN_AUTO) {
+        int pw = 0, ph = 0;
+        SDL_Window *win = gl_backend_window();
+        if (win) SDL_GetWindowSizeInPixels(win, &pw, &ph);
+        // Only wider-than-16:9 windows (21:9, 32:9, 16:10 stays 16:9 with bars)
+        if (pw > 0 && ph > 0 && (int64_t)pw * 9 > (int64_t)ph * 16 + ph / 20) {
+            int wide_w = (int)(((int64_t)g_vfbo_h * pw / ph) & ~(int64_t)1);
+            if (wide_w > g_vfbo_w && wide_w <= 32768) {
+                g_ws_off_px = (wide_w - g_vfbo_w) / 2;
+                g_ws_k = (float)g_vfbo_w / (float)wide_w;
+                g_vfbo_w = wide_w;
+                g_ws_active = true;
+                LOG("[gl] widescreen: window %dx%d -> virtual %dx%d (16:9 pillar at x=%d, clip-x factor %.4f)\n",
+                    pw, ph, g_vfbo_w, g_vfbo_h, g_ws_off_px, (double)g_ws_k);
+            }
+        }
+    }
+    g_canvas_w = (int)(((int64_t)g_vfbo_w * CANVAS_DIM + VFBO_BASE_W - 1) / VFBO_BASE_W);
+    g_canvas_h = (CANVAS_DIM * g_res_scale_pct) / 100;
     if (!g_gl.p_glGenFramebuffers || !g_gl.p_glBindFramebuffer || !g_gl.p_glGenTextures ||
         !g_gl.p_glBindTexture || !g_gl.p_glTexImage2D || !g_gl.p_glTexParameteri ||
         !g_gl.p_glFramebufferTexture2D || !g_gl.p_glGenRenderbuffers ||
@@ -956,6 +1146,11 @@ void gl_hle_blit_virtual_fbo(int win_w, int win_h) {
     g_vp_y = dst_y;
     g_vp_w = dst_w;
     g_vp_h = dst_h;
+    if (g_ws_active && g_vfbo_w > 0) {
+        int guest_w_host = g_vfbo_w - 2 * g_ws_off_px;
+        g_vp_x = dst_x + (int)((int64_t)dst_w * g_ws_off_px / g_vfbo_w);
+        g_vp_w = (int)((int64_t)dst_w * guest_w_host / g_vfbo_w);
+    }
     g_win_w = win_w;
     g_win_h = win_h;
     pthread_mutex_unlock(&g_gl_lock);
@@ -1102,6 +1297,11 @@ void gl_hle_log_summary(void) {
     LOG("[gl] SUMMARY shader_audit: scanned=%d gl_FragCoord=%d textureSize=%d texelFetch=%d dFdx=%d unf_Gaussian=%d\n",
         g_sh_audit_total, g_sh_audit_fragcoord, g_sh_audit_texsize,
         g_sh_audit_texelfetch, g_sh_audit_dfdx, g_sh_audit_gauss_uni);
+    LOG("[gl] SUMMARY canvas: %dx%d allocs=%llu companions=%llu\n", g_canvas_w, g_canvas_h,
+        (unsigned long long)g_canvas_allocs, (unsigned long long)g_canvas_companions);
+    LOG("[gl] SUMMARY widescreen: active=%d virtual=%dx%d pillar_x=%d clip_x=%.4f patched_vs=%llu patched_fs=%llu\n",
+        g_ws_active ? 1 : 0, g_vfbo_w, g_vfbo_h, g_ws_off_px, (double)g_ws_k,
+        (unsigned long long)g_ws_patched_vs, (unsigned long long)g_ws_patched_fs);
     LOG("[gl] SUMMARY min_filter: nearest=%llu linear=%llu nearest_mip_nearest=%llu linear_mip_nearest=%llu "
         "nearest_mip_linear=%llu linear_mip_linear=%llu aniso_applied=%llu (anisotropy=%s)\n",
         (unsigned long long)g_minf_counts[0], (unsigned long long)g_minf_counts[1],
@@ -1178,6 +1378,116 @@ void gl_hle_trace_swap_end(uint64_t frame_num) {
                                g_vfbo_color, g_vfbo_depth);
 }
 
+// ---- Widescreen / gl_FragCoord helpers
+static WsProg *ws_prog_slot(GLuint prog, bool create) {
+    if (!prog) return NULL;
+    uint32_t idx = (uint32_t)(prog * 2654435761u) & (WS_PROG_CAP - 1);
+    for (uint32_t i = 0; i < WS_PROG_CAP; i++) {
+        WsProg *s = &g_ws_progs[(idx + i) & (WS_PROG_CAP - 1)];
+        if (s->used && s->prog == prog) return s;
+        if (!s->used) {
+            if (!create) return NULL;
+            memset(s, 0, sizeof *s);
+            s->prog = prog;
+            s->used = true;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static void ws_prog_register(GLuint prog) {
+    if (!g_gl.p_glGetUniformLocation) return;
+    WsProg *s = ws_prog_slot(prog, true);
+    if (!s) return;
+    s->loc_ws = g_gl.p_glGetUniformLocation(prog, YW_WS_UNIFORM);
+    s->loc_fc = g_gl.p_glGetUniformLocation(prog, YW_FC_UNIFORM);
+    s->ws_x = -1.0f;  // force the first upload (a fresh program's uniforms are all 0)
+    s->fc[0] = s->fc[1] = s->fc[2] = s->fc[3] = -1.0f;
+}
+
+// Framebuffers holding the guest's 1920x1080 frame: the default one and the game's canvas.
+static bool ws_is_pillar_fbo(GLuint fbo) {
+    if (fbo == 0) return true;
+    pthread_mutex_lock(&g_gl_lock);
+    bool c = fbo_is_canvas_locked(fbo);
+    pthread_mutex_unlock(&g_gl_lock);
+    return c;
+}
+
+// Called right before every guest draw: uploads the clip-x factor and gl_FragCoord mapping that
+// match the current framebuffer to the program's injected uniforms (only when they changed).
+static void ws_before_draw(void) {
+    WsProg *s = ws_prog_slot(g_cur_prog, false);
+    if (!s || (s->loc_ws < 0 && s->loc_fc < 0)) return;
+    float ws_x = 1.0f, fc[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    GLuint fbo = g_guest_draw_fbo;
+    bool scaled;
+    pthread_mutex_lock(&g_gl_lock);
+    scaled = g_res_scale_pct > 100 && fbo_is_scaled_locked(fbo);
+    pthread_mutex_unlock(&g_gl_lock);
+    if (scaled) fc[2] = fc[3] = 100.0f / (float)g_res_scale_pct;
+    if (g_ws_active && ws_is_pillar_fbo(fbo)) {
+        fc[0] = (float)g_ws_off_px;
+        if (g_ws_vp_full) ws_x = g_ws_k;
+    }
+    if (s->loc_ws >= 0 && s->ws_x != ws_x && g_gl.p_glUniform4f) {
+        g_gl.p_glUniform4f(s->loc_ws, ws_x, 0.0f, 0.0f, 0.0f);
+        s->ws_x = ws_x;
+    }
+    if (s->loc_fc >= 0 && memcmp(s->fc, fc, sizeof fc) != 0 && g_gl.p_glUniform4f) {
+        g_gl.p_glUniform4f(s->loc_fc, fc[0], fc[1], fc[2], fc[3]);
+        memcpy(s->fc, fc, sizeof fc);
+    }
+}
+
+static bool ws_is_full_guest_rect(GLint x, GLint y, GLsizei w, GLsizei h) {
+    return x <= 0 && y <= 0 && x + w >= VFBO_BASE_W && y + h >= VFBO_BASE_H;
+}
+
+// Guest rect -> host rect on the current draw framebuffer (res scale, then widescreen pillar).
+// `allow_full`: a full-screen rect on the default framebuffer covers the whole widened frame.
+static void ws_map_rect(GLuint fbo, bool allow_full, GLint *x, GLint *y, GLsizei *w, GLsizei *h, bool *scaled_out) {
+    GLint gx = *x, gy = *y;
+    GLsizei gw = *w, gh = *h;
+    bool scaled = false;
+    if (g_res_scale_pct > 100) {
+        pthread_mutex_lock(&g_gl_lock);
+        scaled = fbo_is_scaled_locked(fbo);
+        pthread_mutex_unlock(&g_gl_lock);
+        if (scaled) {
+            *x = (GLint)(((int64_t)gx * g_res_scale_pct) / 100);
+            *y = (GLint)(((int64_t)gy * g_res_scale_pct) / 100);
+            *w = (GLsizei)(((int64_t)gw * g_res_scale_pct) / 100);
+            *h = (GLsizei)(((int64_t)gh * g_res_scale_pct) / 100);
+        }
+    }
+    if (g_ws_active && ws_is_pillar_fbo(fbo)) {
+        if (allow_full && ws_is_full_guest_rect(gx, gy, gw, gh)) {
+            *x = 0;
+            *w = g_vfbo_w;
+        } else {
+            *x += g_ws_off_px;
+        }
+    }
+    if (scaled_out) *scaled_out = scaled;
+}
+
+static void ws_apply_viewport(void) {
+    GLint x = g_guest_vp[0], y = g_guest_vp[1];
+    GLsizei w = g_guest_vp[2], h = g_guest_vp[3];
+    ws_map_rect(g_guest_draw_fbo, true, &x, &y, &w, &h, NULL);
+    g_ws_vp_full = ws_is_full_guest_rect(g_guest_vp[0], g_guest_vp[1], g_guest_vp[2], g_guest_vp[3]);
+    g_gl.p_glViewport(x, y, w, h);
+}
+
+static void ws_apply_scissor(void) {
+    GLint x = g_guest_sc[0], y = g_guest_sc[1];
+    GLsizei w = g_guest_sc[2], h = g_guest_sc[3];
+    ws_map_rect(g_guest_draw_fbo, true, &x, &y, &w, &h, NULL);
+    g_gl.p_glScissor(x, y, w, h);
+}
+
 // ---- Individual HLE wrappers for all 90 closed gl* functions + helpers
 static void hle_glActiveTexture(Cpu *c) {
     GLenum u = U32(0);
@@ -1200,6 +1510,12 @@ static void hle_glBindFramebuffer(Cpu *c) {
     if (target == GL_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER) g_guest_read_fbo = fb;
     GLuint real_fb = (fb == 0 && g_virtual_fbo != 0) ? g_virtual_fbo : fb;
     g_gl.p_glBindFramebuffer(target, real_fb);
+    // Viewport / scissor are global state but their host mapping depends on the draw target
+    // (res scale, widescreen pillar): re-apply the guest's last values for the new one.
+    if ((target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) && (g_res_scale_pct > 100 || g_ws_active)) {
+        if (g_guest_vp_set && g_gl.p_glViewport) ws_apply_viewport();
+        if (g_guest_sc_set && g_gl.p_glScissor) ws_apply_scissor();
+    }
     if (gl_trace_is_active()) {
         pthread_mutex_lock(&g_gl_lock);
         bool sc = fbo_is_scaled_locked(fb);
@@ -1361,6 +1677,17 @@ static void audit_full_shader_source(GLuint shader, const GLchar *const *strings
             shader, has_fc, has_ts, has_tf, has_dx, has_gs, p, full);
     }
     gl_trace_on_shader_source(shader, full, p, has_fc, has_ts, has_tf, has_dx, has_gs);
+    // (dev) YW1_DUMP_SHADERS=<dir>: write every guest shader source as <dir>/shader_<id>.glsl
+    const char *dump_dir = getenv("YW1_DUMP_SHADERS");
+    if (dump_dir && *dump_dir) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/shader_%u.glsl", dump_dir, shader);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(full, 1, p, f);
+            fclose(f);
+        }
+    }
     free(full);
 }
 
@@ -1383,6 +1710,35 @@ static void hle_glShaderSource(Cpu *c) {
         buf[pos] = 0;
         store_shader_head(shader, buf, pos);
         audit_full_shader_source(shader, strings, count, lengths);
+        int stage = shader < WS_SHADER_IDS ? g_shader_stage[shader] : 0;
+        if (stage) {
+            size_t total = 0;
+            for (GLsizei i = 0; i < count; i++)
+                if (strings[i]) total += (lengths && lengths[i] >= 0) ? (size_t)lengths[i] : strlen(strings[i]);
+            char *full = (char *)malloc(total + 1);
+            if (full) {
+                size_t p = 0;
+                for (GLsizei i = 0; i < count; i++) {
+                    if (!strings[i]) continue;
+                    size_t n = (lengths && lengths[i] >= 0) ? (size_t)lengths[i] : strlen(strings[i]);
+                    memcpy(full + p, strings[i], n);
+                    p += n;
+                }
+                full[p] = 0;
+                size_t out_len = 0;
+                char *patched = yw_ws_patch_shader(full, p, stage == 1, &out_len);
+                free(full);
+                if (patched) {
+                    if (stage == 1) g_ws_patched_vs++;
+                    else g_ws_patched_fs++;
+                    const GLchar *one = patched;
+                    GLint one_len = (GLint)out_len;
+                    g_gl.p_glShaderSource(shader, 1, &one, &one_len);
+                    free(patched);
+                    return;
+                }
+            }
+        }
     }
     g_gl.p_glShaderSource(shader, count, strings, lengths);
 }
@@ -1513,6 +1869,7 @@ static void hle_glCopyTexImage2D(Cpu *c) {
     GLint x = I32(3), y = I32(4);
     GLsizei w = I32(5), h = I32(6);
     GLint border = I32(7);
+    if (g_ws_active && ws_is_pillar_fbo(g_guest_read_fbo)) x += g_ws_off_px;
     g_gl.p_glCopyTexImage2D(target, level, int_fmt, x, y, w, h, border);
     if (gl_trace_hotkey_enabled()) {
         pthread_mutex_lock(&g_gl_lock);
@@ -1527,6 +1884,7 @@ static void hle_glCopyTexSubImage2D(Cpu *c) {
     GLenum target = U32(0);
     GLint level = I32(1), xoff = I32(2), yoff = I32(3), x = I32(4), y = I32(5);
     GLsizei w = I32(6), h = I32(7);
+    if (g_ws_active && ws_is_pillar_fbo(g_guest_read_fbo)) x += g_ws_off_px;
     g_gl.p_glCopyTexSubImage2D(target, level, xoff, yoff, x, y, w, h);
     if (gl_trace_hotkey_enabled()) {
         pthread_mutex_lock(&g_gl_lock);
@@ -1545,6 +1903,7 @@ static void hle_glCreateProgram(Cpu *c) {
 static void hle_glCreateShader(Cpu *c) {
     GLenum t = U32(0);
     GLuint sh = g_gl.p_glCreateShader(t);
+    if (sh < WS_SHADER_IDS) g_shader_stage[sh] = (t == 0x8B31) ? 1 : (t == 0x8B30) ? 2 : 0;
     gl_trace_on_create_shader(t, sh);
     c->x[0] = (uint64_t)sh;
 }
@@ -1619,6 +1978,7 @@ static void hle_glDrawArrays(Cpu *c) {
     GLenum m = U32(0); GLint first = I32(1); GLsizei cnt = I32(2);
     g_pending_d24s8_stencil_clear = false;
     __atomic_fetch_add(&g_total_draws, 1, __ATOMIC_RELAXED);
+    ws_before_draw();
     g_gl.p_glDrawArrays(m, first, cnt);
     gl_trace_log_draw_arrays(m, first, cnt, g_guest_draw_fbo, trace_poll_err());
 }
@@ -1647,6 +2007,7 @@ static void hle_glDrawElements(Cpu *c) {
     __atomic_fetch_add(&g_total_draws, 1, __ATOMIC_RELAXED);
     GLint atest_loc = -1;
     bool suppressed = lens_mask_atest_suppress_begin(&atest_loc);
+    ws_before_draw();
     g_gl.p_glDrawElements(m, cnt, t, idx);
     if (suppressed) g_gl.p_glUniform1i(atest_loc, 1);
     gl_trace_log_draw_elements(m, cnt, t, idx, g_guest_draw_fbo, trace_poll_err());
@@ -1705,6 +2066,10 @@ static void hle_glGetIntegerv(Cpu *c) {
         (GLuint)*data == g_virtual_fbo) {
         *data = 0;
     }
+    // Report the guest's own viewport / scissor box: the host values are res-scaled and widened, and
+    // the game saves and restores them (glGetIntegerv -> glViewport), which would scale them twice.
+    if (data && pname == 0x0BA2 /*GL_VIEWPORT*/ && g_guest_vp_set) memcpy(data, g_guest_vp, sizeof g_guest_vp);
+    if (data && pname == 0x0C10 /*GL_SCISSOR_BOX*/ && g_guest_sc_set) memcpy(data, g_guest_sc, sizeof g_guest_sc);
 }
 static void hle_glGetProgramiv(Cpu *c) { g_gl.p_glGetProgramiv(U32(0), U32(1), (GLint *)PTR(2)); }
 static void hle_glGetShaderPrecisionFormat(Cpu *c) {
@@ -1763,6 +2128,7 @@ static void hle_glLinkProgram(Cpu *c) {
         if (ok) {
             int n = __atomic_add_fetch(&g_prog_ok, 1, __ATOMIC_RELAXED);
             if (n == 1 || n % 25 == 0) LOG("[gl] programs linked ok=%d fail=%d\n", n, g_prog_fail);
+            ws_prog_register(prog);
             if (gl_trace_hotkey_enabled()) {
                 char snames[16][64];
                 GLenum stypes[16];
@@ -1802,7 +2168,11 @@ static void hle_glPolygonOffset(Cpu *c) { g_gl.p_glPolygonOffset(F32(0), F32(1))
 static void hle_glReadBuffer(Cpu *c) {
     if (g_gl.p_glReadBuffer) g_gl.p_glReadBuffer(rewrite_default_fbo_buf(U32(0), false));
 }
-static void hle_glReadPixels(Cpu *c) { g_gl.p_glReadPixels(I32(0), I32(1), I32(2), I32(3), U32(4), U32(5), PTR(6)); }
+static void hle_glReadPixels(Cpu *c) {
+    GLint x = I32(0);
+    if (g_ws_active && ws_is_pillar_fbo(g_guest_read_fbo)) x += g_ws_off_px;
+    g_gl.p_glReadPixels(x, I32(1), I32(2), I32(3), U32(4), U32(5), PTR(6));
+}
 static void hle_glRenderbufferStorage(Cpu *c) {
     GLenum target = U32(0), fmt = U32(1);
     GLsizei w = I32(2), h = I32(3);
@@ -1810,14 +2180,19 @@ static void hle_glRenderbufferStorage(Cpu *c) {
     GLsizei real_w = w, real_h = h;
     GLuint rbo = 0;
     if (target == GL_RENDERBUFFER && w > 0 && h > 0) {
-        if (g_res_scale_pct > 100 && is_16_9_rt_dims(w, h)) {
+        bool canvas = is_canvas_alloc(w, h, fmt, true);
+        if (canvas) {
+            scaled = g_res_scale_pct > 100;
+            real_w = g_canvas_w;
+            real_h = g_canvas_h;
+        } else if (g_res_scale_pct > 100 && is_16_9_rt_dims(w, h)) {
             scaled = true;
             real_w = (GLsizei)(((int64_t)w * g_res_scale_pct) / 100);
             real_h = (GLsizei)(((int64_t)h * g_res_scale_pct) / 100);
         }
         pthread_mutex_lock(&g_gl_lock);
         rbo = g_cur_rbo;
-        obj_dim_set_locked(g_rbo_dims, rbo, fmt, w, h, scaled);
+        obj_dim_set_locked(g_rbo_dims, rbo, fmt, w, h, scaled, canvas);
         pthread_mutex_unlock(&g_gl_lock);
     }
     g_gl.p_glRenderbufferStorage(target, fmt, real_w, real_h);
@@ -1831,17 +2206,9 @@ static void hle_glScissor(Cpu *c) {
     GLint x = gx, y = gy;
     GLsizei w = gw, h = gh;
     bool scale_cur = false;
-    if (g_res_scale_pct > 100) {
-        pthread_mutex_lock(&g_gl_lock);
-        scale_cur = fbo_is_scaled_locked(g_guest_draw_fbo);
-        pthread_mutex_unlock(&g_gl_lock);
-        if (scale_cur) {
-            x = (GLint)(((int64_t)x * g_res_scale_pct) / 100);
-            y = (GLint)(((int64_t)y * g_res_scale_pct) / 100);
-            w = (GLsizei)(((int64_t)w * g_res_scale_pct) / 100);
-            h = (GLsizei)(((int64_t)h * g_res_scale_pct) / 100);
-        }
-    }
+    g_guest_sc[0] = gx; g_guest_sc[1] = gy; g_guest_sc[2] = gw; g_guest_sc[3] = gh;
+    g_guest_sc_set = true;
+    ws_map_rect(g_guest_draw_fbo, true, &x, &y, &w, &h, &scale_cur);
     g_gl.p_glScissor(x, y, w, h);
     gl_trace_log_scissor(gx, gy, gw, gh, x, y, w, h, scale_cur, g_guest_draw_fbo, trace_poll_err());
 }
@@ -1909,14 +2276,26 @@ static void hle_glTexImage2D(Cpu *c) {
     GLuint tex_id = 0;
     if (target == GL_TEXTURE_2D && level == 0 && w > 0 && h > 0) {
         // Scale 16:9 offscreen render target textures (pixels == NULL); exclude movie uploads (pixels != NULL), UI, and 2048x2048 shadows.
-        if (g_res_scale_pct > 100 && pixels == NULL && is_16_9_rt_dims(w, h)) {
+        bool canvas = pixels == NULL && is_canvas_alloc(w, h, (GLenum)int_fmt, false);
+        if (canvas) {
+            scaled = g_res_scale_pct > 100;
+            real_w = g_canvas_w;
+            real_h = g_canvas_h;
+            g_canvas_allocs++;
+        } else if (g_res_scale_pct > 100 && pixels == NULL && is_16_9_rt_dims(w, h)) {
             scaled = true;
             real_w = (GLsizei)(((int64_t)w * g_res_scale_pct) / 100);
             real_h = (GLsizei)(((int64_t)h * g_res_scale_pct) / 100);
         }
         pthread_mutex_lock(&g_gl_lock);
         tex_id = g_cur_tex2d;
-        obj_dim_set_locked(g_tex_dims, tex_id, (GLenum)int_fmt, w, h, scaled);
+        obj_dim_set_locked(g_tex_dims, tex_id, (GLenum)int_fmt, w, h, scaled, canvas);
+        ObjDimSlot *ts = obj_dim_find_locked(g_tex_dims, tex_id);
+        if (ts) {
+            ts->has_data = pixels != NULL;
+            ts->ext_fmt = fmt;
+            ts->ext_type = type;
+        }
         pthread_mutex_unlock(&g_gl_lock);
     }
     g_gl.p_glTexImage2D(target, level, int_fmt, real_w, real_h, border, fmt, type, pixels);
@@ -2014,17 +2393,10 @@ static void hle_glViewport(Cpu *c) {
     g_cur_vp_h = gh;
     record_viewport_stat(gw, gh);
     bool scale_cur = false;
-    if (g_res_scale_pct > 100) {
-        pthread_mutex_lock(&g_gl_lock);
-        scale_cur = fbo_is_scaled_locked(g_guest_draw_fbo);
-        pthread_mutex_unlock(&g_gl_lock);
-        if (scale_cur) {
-            x = (GLint)(((int64_t)x * g_res_scale_pct) / 100);
-            y = (GLint)(((int64_t)y * g_res_scale_pct) / 100);
-            w = (GLsizei)(((int64_t)w * g_res_scale_pct) / 100);
-            h = (GLsizei)(((int64_t)h * g_res_scale_pct) / 100);
-        }
-    }
+    g_guest_vp[0] = gx; g_guest_vp[1] = gy; g_guest_vp[2] = gw; g_guest_vp[3] = gh;
+    g_guest_vp_set = true;
+    ws_map_rect(g_guest_draw_fbo, true, &x, &y, &w, &h, &scale_cur);
+    g_ws_vp_full = ws_is_full_guest_rect(gx, gy, gw, gh);
     g_gl.p_glViewport(x, y, w, h);
     gl_trace_log_viewport(gx, gy, gw, gh, x, y, w, h, scale_cur, g_guest_draw_fbo, trace_poll_err());
 }
@@ -2086,6 +2458,10 @@ static void hle_glBlitFramebuffer(Cpu *c) {
             dx1 = (GLint)(((int64_t)dx1 * g_res_scale_pct) / 100);
             dy1 = (GLint)(((int64_t)dy1 * g_res_scale_pct) / 100);
         }
+    }
+    if (g_ws_active) {
+        if (ws_is_pillar_fbo(g_guest_read_fbo)) { sx0 += g_ws_off_px; sx1 += g_ws_off_px; }
+        if (ws_is_pillar_fbo(g_guest_draw_fbo)) { dx0 += g_ws_off_px; dx1 += g_ws_off_px; }
     }
     g_gl.p_glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
     gl_trace_log_blit_framebuffer(g_guest_read_fbo, g_guest_draw_fbo, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1,

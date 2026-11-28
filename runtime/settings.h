@@ -5,6 +5,7 @@
 enum { WIN_WINDOWED = 0, WIN_BORDERLESS = 1, WIN_EXCLUSIVE = 2 };
 enum { OUT_RES_AUTO = 0, OUT_RES_720P = 1, OUT_RES_1080P = 2, OUT_RES_1440P = 3, OUT_RES_4K = 4 };
 enum { RES_SCALE_1X = 0, RES_SCALE_1_5X = 1, RES_SCALE_2X = 2, RES_SCALE_3X = 3, RES_SCALE_4X = 4, N_RES_SCALES = 5 };
+enum { WIDESCREEN_OFF = 0, WIDESCREEN_AUTO = 1, N_WIDESCREEN = 2 };
 enum { ANISO_OFF = 0, ANISO_2X = 1, ANISO_4X = 2, ANISO_8X = 3, ANISO_16X = 4, N_ANISO = 5 };
 enum { ASPECT_MODE_LOCK_16_9 = 0, ASPECT_MODE_STRETCH = 1 };
 enum { VSYNC_MAILBOX = 0, VSYNC_FIFO = 1, VSYNC_IMMEDIATE = 2 };
@@ -55,6 +56,7 @@ typedef struct {
     int window_mode;         // WIN_* (0=windowed, 1=borderless fullscreen, 2=exclusive fullscreen)
     int output_res;          // OUT_RES_* (0=auto, 1=720p, 2=1080p, 3=1440p, 4=4k)
     int res_scale;           // RES_SCALE_* (0=1.0x/1080p, 1=1.5x/1620p, 2=2.0x/4k, 3=3.0x/6k, 4=4.0x/8k)
+    int widescreen;          // WIDESCREEN_* (0=off: 16:9 frame, 1=auto: Hor+ to the window aspect when wider than 16:9)
     int anisotropy;          // ANISO_* (0=off, 1=2x, 2=4x, 3=8x, 4=16x) applied to mipmapped game textures
     int aspect_mode;         // ASPECT_MODE_* (0=lock 16:9, 1=stretch)
     int vsync_mode;          // VSYNC_* (0=adaptive/mailbox, 1=vsync on/fifo, 2=vsync off/immediate)
