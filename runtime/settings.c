@@ -54,6 +54,7 @@ Settings g_settings = {
     .window_mode = WIN_WINDOWED,
     .output_res = OUT_RES_AUTO,
     .res_scale = RES_SCALE_1X,
+    .anisotropy = ANISO_16X,
     .aspect_mode = ASPECT_MODE_LOCK_16_9,
     .vsync_mode = VSYNC_MAILBOX,
     .fps_mode = FPS_MODE_60,
@@ -210,7 +211,8 @@ const char *settings_language_name(void) {
 
 static const char *const k_window_modes[] = {"windowed", "borderless", "exclusive"};
 static const char *const k_output_res[] = {"auto", "720p", "1080p", "1440p", "4k"};
-static const char *const k_res_scales[] = {"1x", "1.5x", "2x"};
+static const char *const k_res_scales[] = {"1x", "1.5x", "2x", "3x", "4x"};
+static const char *const k_aniso_modes[] = {"off", "2x", "4x", "8x", "16x"};
 static const char *const k_aspect_modes[] = {"16:9", "stretch"};
 static const char *const k_vsync_modes[] = {"mailbox", "fifo", "immediate"};
 static const char *const k_hud_modes[] = {"off", "fps", "detailed"};
@@ -277,8 +279,11 @@ void settings_load(void) {
         else if (!strcmp(key, "res_scale")) {
             if (!strcmp(val, "1.5x") || !strcmp(val, "150")) g_settings.res_scale = RES_SCALE_1_5X;
             else if (!strcmp(val, "2x") || !strcmp(val, "200")) g_settings.res_scale = RES_SCALE_2X;
-            else g_settings.res_scale = parse_choice(val, k_res_scales, 3, RES_SCALE_1X);
+            else if (!strcmp(val, "3x") || !strcmp(val, "300")) g_settings.res_scale = RES_SCALE_3X;
+            else if (!strcmp(val, "4x") || !strcmp(val, "400")) g_settings.res_scale = RES_SCALE_4X;
+            else g_settings.res_scale = parse_choice(val, k_res_scales, N_RES_SCALES, RES_SCALE_1X);
         }
+        else if (!strcmp(key, "anisotropy")) g_settings.anisotropy = parse_choice(val, k_aniso_modes, N_ANISO, ANISO_16X);
         else if (!strcmp(key, "aspect_mode")) g_settings.aspect_mode = parse_choice(val, k_aspect_modes, 2, ASPECT_MODE_LOCK_16_9);
         else if (!strcmp(key, "vsync_mode")) g_settings.vsync_mode = parse_choice(val, k_vsync_modes, 3, VSYNC_MAILBOX);
         else if (!strcmp(key, "fps_mode")) {
@@ -371,7 +376,8 @@ void settings_save(void) {
     fprintf(f, "window_mode = %s\n", k_window_modes[clamp_int(g_settings.window_mode, 0, 2)]);
     fprintf(f, "fullscreen = %d\n", g_settings.window_mode != WIN_WINDOWED ? 1 : 0);
     fprintf(f, "output_res = %s\n", k_output_res[clamp_int(g_settings.output_res, 0, 4)]);
-    fprintf(f, "res_scale = %s\n", k_res_scales[clamp_int(g_settings.res_scale, 0, 2)]);
+    fprintf(f, "res_scale = %s\n", k_res_scales[clamp_int(g_settings.res_scale, 0, N_RES_SCALES - 1)]);
+    fprintf(f, "anisotropy = %s\n", k_aniso_modes[clamp_int(g_settings.anisotropy, 0, N_ANISO - 1)]);
     fprintf(f, "aspect_mode = %s\n", k_aspect_modes[clamp_int(g_settings.aspect_mode, 0, 1)]);
     fprintf(f, "vsync_mode = %s\n", k_vsync_modes[clamp_int(g_settings.vsync_mode, 0, 2)]);
     fprintf(f, "fps_mode = %d\n", clamp_int(g_settings.fps_mode, 0, 1));

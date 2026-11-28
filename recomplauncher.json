@@ -241,7 +241,7 @@
       "id": "res_scale",
       "label": "Internal resolution scale",
       "group": "Display",
-      "help": "Internal OpenGL 3D framebuffer scale relative to the Switch 1080p render target. Higher scales sharpen 3D geometry.",
+      "help": "Internal OpenGL 3D framebuffer scale relative to the Switch 1080p render target. Higher scales sharpen 3D geometry; 3x/4x are area-downsampled to your screen for supersampled anti-aliasing.",
       "choices": [
         {
           "label": "1x (1080p)",
@@ -260,10 +260,65 @@
           "set": {
             "res_scale": "2x"
           }
+        },
+        {
+          "label": "3x (6K 3240p)",
+          "set": {
+            "res_scale": "3x"
+          }
+        },
+        {
+          "label": "4x (8K 4320p)",
+          "set": {
+            "res_scale": "4x"
+          }
         }
       ],
       "defaults": {
         "res_scale": "1x"
+      },
+      "in": "main",
+      "advanced": false
+    },
+    {
+      "id": "anisotropy",
+      "label": "Anisotropic filtering",
+      "group": "Display",
+      "help": "Keeps ground and wall textures sharp at oblique angles. Negligible performance cost.",
+      "choices": [
+        {
+          "label": "16x (Recommended)",
+          "set": {
+            "anisotropy": "16x"
+          }
+        },
+        {
+          "label": "8x",
+          "set": {
+            "anisotropy": "8x"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "anisotropy": "4x"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "anisotropy": "2x"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "anisotropy": "off"
+          }
+        }
+      ],
+      "defaults": {
+        "anisotropy": "16x"
       },
       "in": "main",
       "advanced": false

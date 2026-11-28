@@ -307,6 +307,13 @@ typedef enum {
     STR_OPT_FPS_MODE_DESC_UNSUPPORTED,
     STR_OPT_QUICK_60FPS,
 
+    // Image quality: 3x/4x internal resolution & anisotropic filtering
+    STR_RES_SCALE_3X,
+    STR_RES_SCALE_4X,
+    STR_OPT_ANISO,
+    STR_ANISO_OFF,
+    STR_OPT_ANISO_DESC,
+
     STR_COUNT
 } UiStr;
 

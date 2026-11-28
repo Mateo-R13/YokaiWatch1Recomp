@@ -14,6 +14,7 @@
 #include "../settings.h"
 #include "../simd.h"
 #include "gl_backend.h"
+#include "gl_downscale.h"
 #include "gl_imgui.h"
 #include "gl_trace.h"
 
@@ -533,6 +534,8 @@ static int resolve_configured_res_scale_pct(void) {
     if (env && *env) {
         double v = atof(env);
         int pct = (v > 10.0) ? (int)(v + 0.5) : (int)(v * 100.0 + 0.5);
+        if (pct >= 350) return 400;
+        if (pct >= 250) return 300;
         if (pct >= 180) return 200;
         if (pct >= 125) return 150;
         return 100;
@@ -540,6 +543,8 @@ static int resolve_configured_res_scale_pct(void) {
     switch (g_settings.res_scale) {
     case RES_SCALE_1_5X: return 150;
     case RES_SCALE_2X:   return 200;
+    case RES_SCALE_3X:   return 300;
+    case RES_SCALE_4X:   return 400;
     case RES_SCALE_1X:
     default:             return 100;
     }
@@ -822,6 +827,7 @@ RT_ON_RESET(gl_hle_reset) {
     g_vfbo_w = VFBO_BASE_W;
     g_vfbo_h = VFBO_BASE_H;
     g_virtual_fbo = g_vfbo_color = g_vfbo_depth = 0;
+    gl_downscale_reset();
     g_guest_draw_fbo = g_guest_read_fbo = 0;
     g_stencil_wmask_front = 0xFFFFFFFFu;
     g_stencil_wmask_back = 0xFFFFFFFFu;
@@ -974,9 +980,12 @@ void gl_hle_blit_virtual_fbo(int win_w, int win_h) {
         g_gl.p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         g_gl.p_glClear(GL_COLOR_BUFFER_BIT);
     }
-    g_gl.p_glBlitFramebuffer(0, 0, g_vfbo_w, g_vfbo_h,
-                             dst_x, dst_y, dst_x + dst_w, dst_y + dst_h,
-                             GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (!gl_downscale_wanted(g_vfbo_w, g_vfbo_h, dst_w, dst_h) ||
+        !gl_downscale_draw(g_vfbo_color, g_vfbo_w, g_vfbo_h, dst_x, dst_y, dst_w, dst_h)) {
+        g_gl.p_glBlitFramebuffer(0, 0, g_vfbo_w, g_vfbo_h,
+                                 dst_x, dst_y, dst_x + dst_w, dst_y + dst_h,
+                                 GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
     gl_trace_log_blit_vfbo(g_virtual_fbo, g_vfbo_w, g_vfbo_h, dst_x, dst_y, dst_w, dst_h);
 
     if (g_gl.p_glClearColor) g_gl.p_glClearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
@@ -1905,9 +1914,46 @@ static void hle_glTexImage2D(Cpu *c) {
         gl_trace_on_tex_image_2d(tex_id, target, int_fmt, w, h, real_w, real_h, scaled, trace_poll_err());
     }
 }
-static void hle_glTexParameterf(Cpu *c) { g_gl.p_glTexParameterf(U32(0), U32(1), F32(0)); }
-static void hle_glTexParameterfv(Cpu *c) { g_gl.p_glTexParameterfv(U32(0), U32(1), (const GLfloat *)CPTR(2)); }
-static void hle_glTexParameteri(Cpu *c) { g_gl.p_glTexParameteri(U32(0), U32(1), I32(2)); }
+// Anisotropic filtering: when the game selects a linear-mipmap minification filter, also raise the
+// texture's max anisotropy (GL 4.6 core / EXT_texture_filter_anisotropic, same enums). Nearest-mipmap
+// filters are left alone so deliberately pixelated textures keep their look.
+#define YW_GL_TEXTURE_MIN_FILTER         0x2801
+#define YW_GL_LINEAR_MIPMAP_NEAREST      0x2701
+#define YW_GL_LINEAR_MIPMAP_LINEAR       0x2703
+#define YW_GL_TEXTURE_MAX_ANISOTROPY     0x84FE
+#define YW_GL_MAX_TEXTURE_MAX_ANISOTROPY 0x84FF
+static float g_aniso_max_hw = -1.0f;
+static void apply_anisotropy(GLenum target, GLenum pname, GLint min_filter) {
+    if (pname != YW_GL_TEXTURE_MIN_FILTER) return;
+    if (min_filter != YW_GL_LINEAR_MIPMAP_NEAREST && min_filter != YW_GL_LINEAR_MIPMAP_LINEAR) return;
+    int mode = g_settings.anisotropy;
+    if (mode <= ANISO_OFF || mode >= N_ANISO || !g_gl.p_glTexParameterf) return;
+    if (g_aniso_max_hw < 0.0f) {
+        GLfloat hw = 0.0f;
+        if (g_gl.p_glGetFloatv) g_gl.p_glGetFloatv(YW_GL_MAX_TEXTURE_MAX_ANISOTROPY, &hw);
+        if (g_gl.p_glGetError) (void)g_gl.p_glGetError();  // swallow INVALID_ENUM on drivers without it
+        g_aniso_max_hw = hw >= 1.0f ? hw : 0.0f;
+        LOG("[gl] anisotropic filtering: hw max %.0fx, requested %dx\n", (double)g_aniso_max_hw, 1 << mode);
+    }
+    if (g_aniso_max_hw < 2.0f) return;
+    float level = (float)(1 << mode);  // ANISO_2X=1 -> 2, ... ANISO_16X=4 -> 16
+    if (level > g_aniso_max_hw) level = g_aniso_max_hw;
+    g_gl.p_glTexParameterf(target, YW_GL_TEXTURE_MAX_ANISOTROPY, level);
+}
+
+static void hle_glTexParameterf(Cpu *c) {
+    g_gl.p_glTexParameterf(U32(0), U32(1), F32(0));
+    apply_anisotropy(U32(0), U32(1), (GLint)F32(0));
+}
+static void hle_glTexParameterfv(Cpu *c) {
+    const GLfloat *v = (const GLfloat *)CPTR(2);
+    g_gl.p_glTexParameterfv(U32(0), U32(1), v);
+    if (v) apply_anisotropy(U32(0), U32(1), (GLint)v[0]);
+}
+static void hle_glTexParameteri(Cpu *c) {
+    g_gl.p_glTexParameteri(U32(0), U32(1), I32(2));
+    apply_anisotropy(U32(0), U32(1), I32(2));
+}
 static void hle_glTexSubImage2D(Cpu *c) {
     g_gl.p_glTexSubImage2D(U32(0), I32(1), I32(2), I32(3), I32(4), I32(5), U32(6), U32(7), STK_PTR(0));
 }

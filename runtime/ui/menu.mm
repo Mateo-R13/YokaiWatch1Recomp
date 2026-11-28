@@ -454,9 +454,15 @@ static void tab_display(float scale) {
                    ui_tr(STR_OPT_ASPECT_DESC), false)) {
         settings_save();
     }
-    const char *res_scales[3] = {ui_tr(STR_RES_SCALE_1X), ui_tr(STR_RES_SCALE_1_5X), ui_tr(STR_RES_SCALE_2X)};
-    if (opt_choice(ui_tr(STR_OPT_RES_SCALE), &g_settings.res_scale, res_scales, 3, RES_SCALE_1X,
+    const char *res_scales[N_RES_SCALES] = {ui_tr(STR_RES_SCALE_1X), ui_tr(STR_RES_SCALE_1_5X), ui_tr(STR_RES_SCALE_2X),
+                                            ui_tr(STR_RES_SCALE_3X), ui_tr(STR_RES_SCALE_4X)};
+    if (opt_choice(ui_tr(STR_OPT_RES_SCALE), &g_settings.res_scale, res_scales, N_RES_SCALES, RES_SCALE_1X,
                    ui_tr(STR_OPT_RES_SCALE_DESC), true)) {
+        settings_save();
+    }
+    const char *aniso_opts[N_ANISO] = {ui_tr(STR_ANISO_OFF), "2x", "4x", "8x", "16x"};
+    if (opt_choice(ui_tr(STR_OPT_ANISO), &g_settings.anisotropy, aniso_opts, N_ANISO, ANISO_16X,
+                   ui_tr(STR_OPT_ANISO_DESC), true)) {
         settings_save();
     }
     const char *vsync_opts[3] = {ui_tr(STR_VSYNC_MAILBOX), ui_tr(STR_VSYNC_FIFO), ui_tr(STR_VSYNC_IMMEDIATE)};

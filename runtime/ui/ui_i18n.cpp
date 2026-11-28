@@ -314,7 +314,7 @@ static const Entry k_table[STR_COUNT] = {
     {"1.0x (1080p 原生)", "1.0x (1080p 原生)", "1.0x (1080p Native)", "1.0x (1080p 標準)", "1.0x (1080p 기본)"},
     {"1.5x (1620p)", "1.5x (1620p)", "1.5x (1620p)", "1.5x (1620p)", "1.5x (1620p)"},
     {"2.0x (2160p 4K)", "2.0x (2160p 4K)", "2.0x (2160p 4K)", "2.0x (2160p 4K)", "2.0x (2160p 4K)"},
-    {"提高 3D 渲染内部分辨率（1.0x=1920x1080，1.5x=2880x1620，2.0x=3840x2160），自动保留阴影与影片原生尺寸；重启游戏后生效。", "提高 3D 渲染內部解析度（1.0x=1920x1080，1.5x=2880x1620，2.0x=3840x2160），自動保留陰影與影片原生尺寸；重啟遊戲後生效。", "Scales 3D internal rendering (1.0x=1080p, 1.5x=1620p, 2.0x=4K) while preserving shadow maps and movies; requires restart.", "3D レンダリング内部解像度を変更します (1080p / 1620p / 4K)。シャドウとムービーは等倍維持。再起動後に反映されます。", "3D 내부 해상도를 조절합니다(1080p / 1620p / 4K). 그림자 및 동영상은 원본 크기 유지. 재시작 시 적용됩니다."},
+    {"提高 3D 渲染内部分辨率（1.0x=1920x1080，1.5x=2880x1620，2.0x=3840x2160），自动保留阴影与影片原生尺寸；重启游戏后生效。", "提高 3D 渲染內部解析度（1.0x=1920x1080，1.5x=2880x1620，2.0x=3840x2160），自動保留陰影與影片原生尺寸；重啟遊戲後生效。", "Scales 3D internal rendering (1.0x=1080p, 1.5x=1620p, 2.0x=4K, 3.0x=6K, 4.0x=8K) while preserving shadow maps and movies; higher modes are area-downsampled to your screen. Requires restart.", "3D レンダリング内部解像度を変更します (1080p / 1620p / 4K)。シャドウとムービーは等倍維持。再起動後に反映されます。", "3D 내부 해상도를 조절합니다(1080p / 1620p / 4K). 그림자 및 동영상은 원본 크기 유지. 재시작 시 적용됩니다."},
     {"1.5x 轻度快进", "1.5x 輕度快進", "1.5x Mild", "1.5x 軽快", "1.5x 약간 빠름"},
     {"Mod 覆盖层 (LayeredFS)", "Mod 覆蓋層 (LayeredFS)", "Mods (LayeredFS)", "Mod オーバーレイ (LayeredFS)", "모드 오버레이 (LayeredFS)"},
     {"启用 mods/ 资源覆盖", "啟用 mods/ 資源覆蓋", "Enable mods/ Overlay", "mods/ オーバーレイを有効化", "mods/ 오버레이 활성화"},
@@ -332,6 +332,13 @@ static const Entry k_table[STR_COUNT] = {
     {"当前帧率已被环境变量 YW1_EXP_60FPS 锁定。", "目前幀率已被環境變數 YW1_EXP_60FPS 鎖定。", "Locked by the YW1_EXP_60FPS environment variable.", "環境変数 YW1_EXP_60FPS により固定されています。", "환경 변수 YW1_EXP_60FPS에 의해 고정되었습니다."},
     {"当前游戏版本 Build ID 尚未验证，为保证内存安全已自动维持原版 30 FPS。", "目前遊戲版本 Build ID 尚未驗證，為確保記憶體安全已自動維持原版 30 FPS。", "Unverified game Build ID detected; safely locked to original 30 FPS.", "未検証のゲーム Build ID のため、安全のためオリジナル 30 FPS に維持されます。", "미확인 게임 Build ID로 인해 안전을 위해 원본 30 FPS로 유지됩니다."},
     {"启用原生 60 FPS（推荐）", "啟用原生 60 FPS（推薦）", "Enable Native 60 FPS", "ネイティブ 60 FPS を有効化", "네이티브 60 FPS 활성화"},
+
+    // Image quality: 3x/4x internal resolution & anisotropic filtering
+    {"3.0x (3240p 6K)", "3.0x (3240p 6K)", "3.0x (3240p 6K)", "3.0x (3240p 6K)", "3.0x (3240p 6K)"},
+    {"4.0x (4320p 8K)", "4.0x (4320p 8K)", "4.0x (4320p 8K)", "4.0x (4320p 8K)", "4.0x (4320p 8K)"},
+    {"各向异性过滤", "各向異性過濾", "Anisotropic Filtering", "異方性フィルタリング", "이방성 필터링"},
+    {"关闭", "關閉", "Off", "オフ", "끄기"},
+    {"让斜视角下的地面与墙面纹理保持清晰；性能开销极低，对新加载的纹理生效。", "讓斜視角下的地面與牆面紋理保持清晰；效能開銷極低，對新載入的紋理生效。", "Keeps ground and wall textures sharp at oblique angles; negligible cost, applies to newly loaded textures.", "斜めから見た地面や壁のテクスチャを鮮明に保ちます。負荷はごくわずかで、新しく読み込まれたテクスチャに適用されます。", "비스듬한 각도의 바닥·벽 텍스처를 선명하게 유지합니다. 부하가 거의 없으며 새로 불러온 텍스처에 적용됩니다."},
 };
 
 static_assert(sizeof(k_table) / sizeof(k_table[0]) == STR_COUNT, "k_table must match UiStr count");
