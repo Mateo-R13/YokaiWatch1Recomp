@@ -1862,6 +1862,32 @@ static void hle_glCompressedTexImage2D(Cpu *c) {
     g_gl.p_glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
 }
 
+// Copies from a res-scaled / widened framebuffer (e.g. the minimap, drawn into a 400x320 corner of the
+// canvas and copied to a 512x512 texture): the guest rect maps to a larger host rect, so a plain
+// glCopyTexSubImage2D would grab a fraction of it. Downsample it into the destination with a blit.
+static GLuint g_copy_tmp_fbo;
+static bool copy_from_mapped_fbo(GLint level, GLint xoff, GLint yoff, GLint x, GLint y, GLsizei w, GLsizei h) {
+    GLint sx = x, sy = y;
+    GLsizei sw = w, sh = h;
+    ws_map_rect(g_guest_read_fbo, false, &sx, &sy, &sw, &sh, NULL);
+    if (sw == w && sh == h) return false;  // same size: caller does a plain (offset) copy
+    if (!g_gl.p_glGenFramebuffers || !g_gl.p_glBlitFramebuffer || !g_gl.p_glFramebufferTexture2D) return false;
+    if (!g_copy_tmp_fbo) g_gl.p_glGenFramebuffers(1, &g_copy_tmp_fbo);
+    GLint dst_tex = 0, prev_draw = 0;
+    g_gl.p_glGetIntegerv(GL_TEXTURE_BINDING_2D, &dst_tex);
+    g_gl.p_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_draw);  // (= draw framebuffer binding)
+    if (!dst_tex) return false;
+    GLboolean sc = g_gl.p_glIsEnabled ? g_gl.p_glIsEnabled(GL_SCISSOR_TEST) : GL_FALSE;
+    if (sc) g_gl.p_glDisable(GL_SCISSOR_TEST);
+    g_gl.p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_copy_tmp_fbo);
+    g_gl.p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, (GLuint)dst_tex, level);
+    g_gl.p_glBlitFramebuffer(sx, sy, sx + sw, sy + sh, xoff, yoff, xoff + w, yoff + h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    g_gl.p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    g_gl.p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw);
+    if (sc) g_gl.p_glEnable(GL_SCISSOR_TEST);
+    return true;
+}
+
 static void hle_glCopyTexImage2D(Cpu *c) {
     GLenum target = U32(0);
     GLint level = I32(1);
@@ -1869,8 +1895,20 @@ static void hle_glCopyTexImage2D(Cpu *c) {
     GLint x = I32(3), y = I32(4);
     GLsizei w = I32(5), h = I32(6);
     GLint border = I32(7);
-    if (g_ws_active && ws_is_pillar_fbo(g_guest_read_fbo)) x += g_ws_off_px;
-    g_gl.p_glCopyTexImage2D(target, level, int_fmt, x, y, w, h, border);
+    bool done = false;
+    if (target == GL_TEXTURE_2D && border == 0 && w > 0 && h > 0) {
+        GLint sx = x, sy = y;
+        GLsizei sw = w, sh = h;
+        ws_map_rect(g_guest_read_fbo, false, &sx, &sy, &sw, &sh, NULL);
+        if (sw != w || sh != h) {
+            g_gl.p_glTexImage2D(target, level, (GLint)int_fmt, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            done = copy_from_mapped_fbo(level, 0, 0, x, y, w, h);
+        } else {
+            x = sx;
+            y = sy;
+        }
+    }
+    if (!done) g_gl.p_glCopyTexImage2D(target, level, int_fmt, x, y, w, h, border);
     if (gl_trace_hotkey_enabled()) {
         pthread_mutex_lock(&g_gl_lock);
         GLuint dst_tex = g_cur_tex2d;
@@ -1884,8 +1922,13 @@ static void hle_glCopyTexSubImage2D(Cpu *c) {
     GLenum target = U32(0);
     GLint level = I32(1), xoff = I32(2), yoff = I32(3), x = I32(4), y = I32(5);
     GLsizei w = I32(6), h = I32(7);
-    if (g_ws_active && ws_is_pillar_fbo(g_guest_read_fbo)) x += g_ws_off_px;
-    g_gl.p_glCopyTexSubImage2D(target, level, xoff, yoff, x, y, w, h);
+    bool done = target == GL_TEXTURE_2D && copy_from_mapped_fbo(level, xoff, yoff, x, y, w, h);
+    if (!done) {
+        GLint sx = x, sy = y;
+        GLsizei sw = w, sh = h;
+        ws_map_rect(g_guest_read_fbo, false, &sx, &sy, &sw, &sh, NULL);
+        g_gl.p_glCopyTexSubImage2D(target, level, xoff, yoff, sx, sy, w, h);
+    }
     if (gl_trace_hotkey_enabled()) {
         pthread_mutex_lock(&g_gl_lock);
         GLuint dst_tex = g_cur_tex2d;
