@@ -517,6 +517,10 @@ static GLuint g_vfbo_depth;
 static GLuint g_guest_draw_fbo;
 static GLuint g_guest_read_fbo;
 
+// Minification filters requested by the game (NEAREST, LINEAR, 4x *_MIPMAP_*) & anisotropy applications
+static uint64_t g_minf_counts[6];
+static uint64_t g_aniso_applied;
+
 static int g_sh_audit_total;
 static int g_sh_audit_fragcoord;
 static int g_sh_audit_texsize;
@@ -1098,6 +1102,12 @@ void gl_hle_log_summary(void) {
     LOG("[gl] SUMMARY shader_audit: scanned=%d gl_FragCoord=%d textureSize=%d texelFetch=%d dFdx=%d unf_Gaussian=%d\n",
         g_sh_audit_total, g_sh_audit_fragcoord, g_sh_audit_texsize,
         g_sh_audit_texelfetch, g_sh_audit_dfdx, g_sh_audit_gauss_uni);
+    LOG("[gl] SUMMARY min_filter: nearest=%llu linear=%llu nearest_mip_nearest=%llu linear_mip_nearest=%llu "
+        "nearest_mip_linear=%llu linear_mip_linear=%llu aniso_applied=%llu (anisotropy=%s)\n",
+        (unsigned long long)g_minf_counts[0], (unsigned long long)g_minf_counts[1],
+        (unsigned long long)g_minf_counts[2], (unsigned long long)g_minf_counts[3],
+        (unsigned long long)g_minf_counts[4], (unsigned long long)g_minf_counts[5],
+        (unsigned long long)g_aniso_applied, g_settings.anisotropy > 0 ? "on" : "off");
     uint64_t astc_calls = 0, astc_ns = 0;
     if (g_ncomp_fmts == 0) {
         LOG("[gl] SUMMARY compressed_tex: none\n");
@@ -1925,6 +1935,8 @@ static void hle_glTexImage2D(Cpu *c) {
 static float g_aniso_max_hw = -1.0f;
 static void apply_anisotropy(GLenum target, GLenum pname, GLint min_filter) {
     if (pname != YW_GL_TEXTURE_MIN_FILTER) return;
+    if (min_filter == 0x2600 || min_filter == 0x2601) g_minf_counts[min_filter - 0x2600]++;
+    else if (min_filter >= 0x2700 && min_filter <= 0x2703) g_minf_counts[2 + (min_filter - 0x2700)]++;
     if (min_filter != YW_GL_LINEAR_MIPMAP_NEAREST && min_filter != YW_GL_LINEAR_MIPMAP_LINEAR) return;
     int mode = g_settings.anisotropy;
     if (mode <= ANISO_OFF || mode >= N_ANISO || !g_gl.p_glTexParameterf) return;
@@ -1939,6 +1951,7 @@ static void apply_anisotropy(GLenum target, GLenum pname, GLint min_filter) {
     float level = (float)(1 << mode);  // ANISO_2X=1 -> 2, ... ANISO_16X=4 -> 16
     if (level > g_aniso_max_hw) level = g_aniso_max_hw;
     g_gl.p_glTexParameterf(target, YW_GL_TEXTURE_MAX_ANISOTROPY, level);
+    g_aniso_applied++;
 }
 
 static void hle_glTexParameterf(Cpu *c) {

@@ -585,6 +585,71 @@ void gl_backend_set_swap_interval(int interval) {
     if (s_window && SDL_GL_GetCurrentContext()) SDL_GL_SetSwapInterval(interval);
 }
 
+// (dev) YW1_SHOT_AT=<frame>[,<frame>...]: save the presented game image (before the overlay) as
+// <YW1_SHOT_DIR or .>/shot_<frame>.bmp, for comparing image-quality settings across runs.
+static void dev_maybe_screenshot(uint64_t frame, int pw, int ph) {
+    static int s_init;
+    static const char *s_spec;
+    if (!s_init) {
+        s_init = 1;
+        s_spec = getenv("YW1_SHOT_AT");
+    }
+    if (!s_spec || pw <= 0 || ph <= 0) return;
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", s_spec);
+    bool hit = false;
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ","))
+        if (strtoull(tok, NULL, 10) == frame) hit = true;
+    if (!hit) return;
+    typedef void(APIENTRY * PFN_ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
+    typedef void(APIENTRY * PFN_PixelStorei)(GLenum, GLint);
+    typedef void(APIENTRY * PFN_ReadBuffer)(GLenum);
+    typedef void(APIENTRY * PFN_BindFramebuffer)(GLenum, GLuint);
+    typedef void(APIENTRY * PFN_GetIntegerv)(GLenum, GLint *);
+    PFN_ReadPixels rp = (PFN_ReadPixels)SDL_GL_GetProcAddress("glReadPixels");
+    PFN_PixelStorei ps = (PFN_PixelStorei)SDL_GL_GetProcAddress("glPixelStorei");
+    PFN_ReadBuffer rb = (PFN_ReadBuffer)SDL_GL_GetProcAddress("glReadBuffer");
+    PFN_BindFramebuffer bf = (PFN_BindFramebuffer)SDL_GL_GetProcAddress("glBindFramebuffer");
+    PFN_GetIntegerv gi = (PFN_GetIntegerv)SDL_GL_GetProcAddress("glGetIntegerv");
+    if (!rp || !ps || !rb || !bf || !gi) return;
+    size_t row = ((size_t)pw * 3 + 3) & ~(size_t)3;
+    uint8_t *px = (uint8_t *)malloc(row * (size_t)ph);
+    if (!px) return;
+    GLint prev_read_fbo = 0, prev_read_buf = 0, prev_pack = 4;
+    gi(0x8CAA /*GL_READ_FRAMEBUFFER_BINDING*/, &prev_read_fbo);
+    gi(0x0C02 /*GL_READ_BUFFER*/, &prev_read_buf);
+    gi(0x0D05 /*GL_PACK_ALIGNMENT*/, &prev_pack);
+    bf(0x8CA8 /*GL_READ_FRAMEBUFFER*/, 0);
+    rb(0x0405 /*GL_BACK*/);
+    ps(0x0D05, 4);
+    rp(0, 0, pw, ph, 0x80E0 /*GL_BGR*/, 0x1401 /*GL_UNSIGNED_BYTE*/, px);  // bottom-up rows, as BMP wants
+    ps(0x0D05, prev_pack);
+    bf(0x8CA8, (GLuint)prev_read_fbo);
+    rb((GLenum)prev_read_buf);
+    const char *dir = getenv("YW1_SHOT_DIR");
+    char path[1024];
+    snprintf(path, sizeof path, "%s/shot_%llu.bmp", dir && *dir ? dir : ".", (unsigned long long)frame);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        uint32_t img = (uint32_t)(row * (size_t)ph), off = 54, file_sz = off + img;
+        uint8_t h[54] = {'B', 'M'};
+        memcpy(h + 2, &file_sz, 4);
+        memcpy(h + 10, &off, 4);
+        uint32_t dib = 40; int32_t w32 = pw, h32 = ph; uint16_t planes = 1, bpp = 24;
+        memcpy(h + 14, &dib, 4);
+        memcpy(h + 18, &w32, 4);
+        memcpy(h + 22, &h32, 4);
+        memcpy(h + 26, &planes, 2);
+        memcpy(h + 28, &bpp, 2);
+        memcpy(h + 34, &img, 4);
+        fwrite(h, 1, sizeof h, f);
+        fwrite(px, 1, img, f);
+        fclose(f);
+        LOG("[gl] screenshot frame=%llu %dx%d -> %s\n", (unsigned long long)frame, pw, ph, path);
+    }
+    free(px);
+}
+
 void gl_backend_swap_buffers(void) {
     static bool s_speed_vsync_overridden;
     static uint64_t s_last_swap_ns;
@@ -599,7 +664,15 @@ void gl_backend_swap_buffers(void) {
     if (!s_probe_t0_ns) s_probe_t0_ns = now_swap_ns;
     s_probe_last_t_ns = now_swap_ns;
     if (frame <= 10 || frame % 60 == 0) {
-        LOG("[gl] eglSwapBuffers frame=%llu\n", (unsigned long long)frame);
+        static uint64_t s_log_prev_ns, s_log_prev_frame;
+        if (s_log_prev_ns && frame > s_log_prev_frame) {
+            double avg_ms = (double)(now_swap_ns - s_log_prev_ns) / 1e6 / (double)(frame - s_log_prev_frame);
+            LOG("[gl] eglSwapBuffers frame=%llu avg_frame=%.2fms\n", (unsigned long long)frame, avg_ms);
+        } else {
+            LOG("[gl] eglSwapBuffers frame=%llu\n", (unsigned long long)frame);
+        }
+        s_log_prev_ns = now_swap_ns;
+        s_log_prev_frame = frame;
     }
     bool want_exp_60fps = gl_backend_effective_60fps();
     bool need_probe = probe_60fps_enabled();
@@ -698,6 +771,7 @@ void gl_backend_swap_buffers(void) {
         gl_backend_apply_pending_vsync();
     }
     gl_hle_blit_virtual_fbo(pw, ph);
+    dev_maybe_screenshot(frame, pw, ph);
     gl_imgui_render_in_game_overlay(frame, win_w, win_h, pw, ph, density);
     SDL_GL_SwapWindow(s_window);
     gl_hle_check_post_swap_errors(frame);
