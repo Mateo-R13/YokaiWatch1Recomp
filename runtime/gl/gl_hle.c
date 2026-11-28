@@ -483,6 +483,7 @@ static GLuint g_stencil_wmask_back = 0xFFFFFFFFu;
 static bool g_pending_d24s8_stencil_clear = false;
 static GLsizei g_cur_vp_w = 0, g_cur_vp_h = 0;
 static bool g_cur_stencil_test = false;
+static bool g_cur_depth_test = false;  // widescreen: 2D UI (no depth test) is clipped to the 16:9 area
 static GLenum g_cur_stencil_func = GL_ALWAYS;
 static GLenum g_cur_stencil_dppass = GL_KEEP;
 static GLuint g_cur_prog = 0;
@@ -545,7 +546,7 @@ static uint8_t g_shader_stage[WS_SHADER_IDS];  // 1 = vertex, 2 = fragment
 typedef struct {
     GLuint prog;
     GLint loc_ws, loc_fc;
-    float ws_x;
+    float ws_x, ws_y;
     float fc[4];
     bool used;
 } WsProg;
@@ -1037,6 +1038,7 @@ RT_ON_RESET(gl_hle_reset) {
     g_pending_d24s8_stencil_clear = false;
     g_cur_vp_w = g_cur_vp_h = 0;
     g_cur_stencil_test = false;
+    g_cur_depth_test = false;
     g_cur_stencil_func = GL_ALWAYS;
     g_cur_stencil_dppass = GL_KEEP;
     g_cur_prog = 0;
@@ -1443,10 +1445,27 @@ static bool ws_is_pillar_fbo(GLuint fbo) {
 
 // Called right before every guest draw: uploads the clip-x factor and gl_FragCoord mapping that
 // match the current framebuffer to the program's injected uniforms (only when they changed).
+static bool g_ws_clip_on;
+static void ws_after_draw(void) {
+    if (g_ws_clip_on && g_gl.p_glDisable) {
+        g_gl.p_glDisable(0x3000);
+        g_gl.p_glDisable(0x3001);
+    }
+    g_ws_clip_on = false;
+}
 static void ws_before_draw(void) {
+    {   // the generated geometry shader writes gl_ClipDistance[0..1]; enable them only for those programs
+        // (switched off again right after the draw, so internal passes and the overlay never see it)
+        GLuint vs = g_cur_prog < WS_SHADER_IDS ? g_prog_vs[g_cur_prog] : 0;
+        if (vs && g_vs_gs[vs] && g_gl.p_glEnable) {
+            g_gl.p_glEnable(0x3000 /*GL_CLIP_DISTANCE0*/);
+            g_gl.p_glEnable(0x3001);
+            g_ws_clip_on = true;
+        }
+    }
     WsProg *s = ws_prog_slot(g_cur_prog, false);
     if (!s || (s->loc_ws < 0 && s->loc_fc < 0)) return;
-    float ws_x = 1.0f, fc[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    float ws_x = 1.0f, ws_y = g_cur_depth_test ? 0.0f : 1.0f, fc[4] = {0.0f, 0.0f, 1.0f, 1.0f};
     GLuint fbo = g_guest_draw_fbo;
     bool scaled;
     pthread_mutex_lock(&g_gl_lock);
@@ -1457,9 +1476,10 @@ static void ws_before_draw(void) {
         fc[0] = (float)g_ws_off_px;
         if (g_ws_vp_full) ws_x = g_ws_k;
     }
-    if (s->loc_ws >= 0 && s->ws_x != ws_x && g_gl.p_glUniform4f) {
-        g_gl.p_glUniform4f(s->loc_ws, ws_x, 0.0f, 0.0f, 0.0f);
+    if (s->loc_ws >= 0 && (s->ws_x != ws_x || s->ws_y != ws_y) && g_gl.p_glUniform4f) {
+        g_gl.p_glUniform4f(s->loc_ws, ws_x, ws_y, 0.0f, 0.0f);
         s->ws_x = ws_x;
+        s->ws_y = ws_y;
     }
     if (s->loc_fc >= 0 && memcmp(s->fc, fc, sizeof fc) != 0 && g_gl.p_glUniform4f) {
         g_gl.p_glUniform4f(s->loc_fc, fc[0], fc[1], fc[2], fc[3]);
@@ -2053,6 +2073,7 @@ static void hle_glDepthMask(Cpu *c) {
 static void hle_glDisable(Cpu *c) {
     GLenum cap = U32(0);
     if (cap == GL_STENCIL_TEST) g_cur_stencil_test = false;
+    if (cap == GL_DEPTH_TEST) g_cur_depth_test = false;
     g_gl.p_glDisable(cap);
     gl_trace_log_enable_cap(cap, false, trace_poll_err());
 }
@@ -2063,6 +2084,7 @@ static void hle_glDrawArrays(Cpu *c) {
     __atomic_fetch_add(&g_total_draws, 1, __ATOMIC_RELAXED);
     ws_before_draw();
     g_gl.p_glDrawArrays(m, first, cnt);
+    ws_after_draw();
     gl_trace_log_draw_arrays(m, first, cnt, g_guest_draw_fbo, trace_poll_err());
 }
 static void hle_glDrawBuffer(Cpu *c) {
@@ -2092,12 +2114,14 @@ static void hle_glDrawElements(Cpu *c) {
     bool suppressed = lens_mask_atest_suppress_begin(&atest_loc);
     ws_before_draw();
     g_gl.p_glDrawElements(m, cnt, t, idx);
+    ws_after_draw();
     if (suppressed) g_gl.p_glUniform1i(atest_loc, 1);
     gl_trace_log_draw_elements(m, cnt, t, idx, g_guest_draw_fbo, trace_poll_err());
 }
 static void hle_glEnable(Cpu *c) {
     GLenum cap = U32(0);
     if (cap == GL_STENCIL_TEST) g_cur_stencil_test = true;
+    if (cap == GL_DEPTH_TEST) g_cur_depth_test = true;
     g_gl.p_glEnable(cap);
     gl_trace_log_enable_cap(cap, true, trace_poll_err());
 }

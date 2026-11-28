@@ -224,8 +224,16 @@ static char *patch_vertex_gs(const char *src, size_t len, size_t *out_len, char 
                         "        }\n"
                         "        if (mn <= -0.999 && mx >= 0.999) squeeze = false;\n"
                         "    }\n"
+                        // 2D layout squeezed into the centred 16:9 area: clip what lies outside the
+                        // original screen (off-screen pages, slide-in panels) so it doesn't show in the
+                        // side bars. 3D (Hor+), depth-tested draws (yw_ws.y = 0) and full-width
+                        // backgrounds are not clipped.
+                        "    bool clip2d = squeeze && yw_persp_v[0] < 0.5 && " YW_WS_UNIFORM ".y > 0.5;\n"
                         "    for (int i = 0; i < 3; i++) {\n"
                         "        vec4 p = gl_in[i].gl_Position;\n"
+                        "        float aw = abs(p.w) * 1.0005;\n"
+                        "        gl_ClipDistance[0] = clip2d ? aw - p.x : 1.0;\n"
+                        "        gl_ClipDistance[1] = clip2d ? aw + p.x : 1.0;\n"
                         "        if (squeeze) p.x *= k;\n"
                         "        gl_Position = p;\n");
     for (int k = 0; ok && k < n; k++)

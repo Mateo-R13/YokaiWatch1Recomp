@@ -382,6 +382,7 @@ void gl_backend_window_init(void) {
     settings_load();
     rt_set_speed_pct((uint32_t)(g_settings.speed_pct >= 100 ? g_settings.speed_pct : 100));
     input_apply_background();
+    SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) FATAL("SDL_Init: %s\n", SDL_GetError());
     input_load_user_mappings();
 
@@ -509,9 +510,20 @@ void gl_backend_apply_window_settings(void) {
     target_size_from_settings(&req_w, &req_h);
     int mode = g_settings.window_mode;
     if (mode == WIN_BORDERLESS) {
+        // A real borderless window covering the display (not an SDL fullscreen window): Alt-Tab switches
+        // instantly and the game keeps showing instead of going black / minimizing.
         g_settings.fullscreen = true;
-        SDL_SetWindowFullscreenMode(s_window, NULL);
-        SDL_SetWindowFullscreen(s_window, true);
+        SDL_SetWindowFullscreen(s_window, false);
+        SDL_SetWindowBordered(s_window, false);
+        SDL_Rect r;
+        SDL_DisplayID did = SDL_GetDisplayForWindow(s_window);
+        if (SDL_GetDisplayBounds(did, &r)) {
+            SDL_SetWindowPosition(s_window, r.x, r.y);
+            SDL_SetWindowSize(s_window, r.w, r.h);
+        } else {
+            SDL_SetWindowFullscreenMode(s_window, NULL);
+            SDL_SetWindowFullscreen(s_window, true);
+        }
     } else if (mode == WIN_EXCLUSIVE) {
         g_settings.fullscreen = true;
         SDL_DisplayID did = SDL_GetDisplayForWindow(s_window);
@@ -532,7 +544,9 @@ void gl_backend_apply_window_settings(void) {
     } else {
         g_settings.fullscreen = false;
         SDL_SetWindowFullscreen(s_window, false);
+        SDL_SetWindowBordered(s_window, true);
         SDL_SetWindowSize(s_window, req_w, req_h);
+        SDL_SetWindowPosition(s_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     }
     SDL_SyncWindow(s_window);
     atomic_store_explicit(&s_pending_swap_interval, vsync_interval_from_settings(), memory_order_release);
