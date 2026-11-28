@@ -518,8 +518,10 @@ void gl_backend_apply_window_settings(void) {
         SDL_Rect r;
         SDL_DisplayID did = SDL_GetDisplayForWindow(s_window);
         if (SDL_GetDisplayBounds(did, &r)) {
+            // One pixel taller than the display: an OpenGL window that exactly matches the monitor is
+            // treated by the driver/DWM like exclusive fullscreen (black screen on Alt-Tab).
             SDL_SetWindowPosition(s_window, r.x, r.y);
-            SDL_SetWindowSize(s_window, r.w, r.h);
+            SDL_SetWindowSize(s_window, r.w, r.h + 1);
         } else {
             SDL_SetWindowFullscreenMode(s_window, NULL);
             SDL_SetWindowFullscreen(s_window, true);

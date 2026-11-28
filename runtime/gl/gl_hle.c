@@ -484,6 +484,10 @@ static bool g_pending_d24s8_stencil_clear = false;
 static GLsizei g_cur_vp_w = 0, g_cur_vp_h = 0;
 static bool g_cur_stencil_test = false;
 static bool g_cur_depth_test = false;  // widescreen: 2D UI (no depth test) is clipped to the 16:9 area
+// widescreen: depth-tested draws seen this frame / last frame. 2D clipping and edge continuation are only
+// used on frames without 3D (menus); over the 3D scene (dialogue portraits, HUD) the UI is left as is.
+static uint32_t g_frame_depth_draws;
+static bool g_prev_frame_3d;
 static GLenum g_cur_stencil_func = GL_ALWAYS;
 static GLenum g_cur_stencil_dppass = GL_KEEP;
 static GLuint g_cur_prog = 0;
@@ -1401,6 +1405,8 @@ static inline GLenum trace_poll_err(void) {
 }
 
 void gl_hle_trace_swap_end(uint64_t frame_num) {
+    g_prev_frame_3d = g_frame_depth_draws >= 20;  // a 3D scene (~70 per frame); menus draw a handful
+    g_frame_depth_draws = 0;
     gl_trace_on_frame_swap_end(frame_num, g_res_scale_pct, g_vfbo_w, g_vfbo_h,
                                g_guest_draw_fbo, g_guest_read_fbo, g_virtual_fbo,
                                g_vfbo_color, g_vfbo_depth);
@@ -1463,9 +1469,10 @@ static void ws_before_draw(void) {
             g_ws_clip_on = true;
         }
     }
+    if (g_cur_depth_test) g_frame_depth_draws++;
     WsProg *s = ws_prog_slot(g_cur_prog, false);
     if (!s || (s->loc_ws < 0 && s->loc_fc < 0)) return;
-    float ws_x = 1.0f, ws_y = g_cur_depth_test ? 0.0f : 1.0f, fc[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    float ws_x = 1.0f, ws_y = (g_cur_depth_test || g_prev_frame_3d) ? 0.0f : 1.0f, fc[4] = {0.0f, 0.0f, 1.0f, 1.0f};
     GLuint fbo = g_guest_draw_fbo;
     bool scaled;
     pthread_mutex_lock(&g_gl_lock);
