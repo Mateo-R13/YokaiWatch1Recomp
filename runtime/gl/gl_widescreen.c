@@ -205,41 +205,102 @@ static char *patch_vertex_gs(const char *src, size_t len, size_t *out_len, char 
     free(r.p);
 
     Buf g = {0};
-    ok = ok && buf_puts(&g, "#version 450\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\n"
+    ok = ok && buf_puts(&g, "#version 450\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 11) out;\n"
                             "uniform vec4 " YW_WS_UNIFORM ";\nin float yw_persp_v[];\n");
     for (int k = 0; ok && k < n; k++) {
         ok = buf_puts(&g, "in ") && buf_puts(&g, v[k].decl) && buf_puts(&g, " yw_v_") && buf_puts(&g, v[k].name) &&
              buf_puts(&g, "[]") && buf_puts(&g, v[k].array) && buf_puts(&g, ";\nout ") && buf_puts(&g, v[k].decl) &&
              buf_puts(&g, " ") && buf_puts(&g, v[k].name) && buf_puts(&g, v[k].array) && buf_puts(&g, ";\n");
     }
+    // yw_emit(i, pos, clip): emits input vertex i at clip-space position pos with its varyings.
+    ok = ok && buf_puts(&g, "void yw_emit(int i, vec4 pos, vec2 clip)\n{\n"
+                            "    gl_ClipDistance[0] = clip.x;\n    gl_ClipDistance[1] = clip.y;\n"
+                            "    gl_Position = pos;\n");
+    for (int k = 0; ok && k < n; k++)
+        ok = buf_puts(&g, "    ") && buf_puts(&g, v[k].name) && buf_puts(&g, " = yw_v_") && buf_puts(&g, v[k].name) &&
+             buf_puts(&g, "[i];\n");
+    ok = ok && buf_puts(&g, "    EmitVertex();\n}\n");
+    // yw_emit_mix(i, j, t, pos): emits a point on the edge i->j (varyings interpolated; non-float
+    // varyings take the nearer vertex's value).
+    ok = ok && buf_puts(&g, "void yw_emit_mix(int i, int j, float t, vec4 pos)\n{\n"
+                            "    gl_ClipDistance[0] = 1.0;\n    gl_ClipDistance[1] = 1.0;\n"
+                            "    gl_Position = pos;\n");
+    for (int k = 0; ok && k < n; k++) {
+        bool mixable = !v[k].array[0] && !strstr(v[k].decl, "flat") && !strstr(v[k].decl, "ivec") &&
+                       !strstr(v[k].decl, "uvec") && !strstr(v[k].decl, "bvec") &&
+                       (strstr(v[k].decl, "float") || strstr(v[k].decl, "vec"));
+        ok = buf_puts(&g, "    ") && buf_puts(&g, v[k].name) && buf_puts(&g, " = ");
+        if (mixable)
+            ok = ok && buf_puts(&g, "mix(yw_v_") && buf_puts(&g, v[k].name) && buf_puts(&g, "[i], yw_v_") &&
+                 buf_puts(&g, v[k].name) && buf_puts(&g, "[j], t);\n");
+        else
+            ok = ok && buf_puts(&g, "t < 0.5 ? yw_v_") && buf_puts(&g, v[k].name) && buf_puts(&g, "[i] : yw_v_") &&
+                 buf_puts(&g, v[k].name) && buf_puts(&g, "[j];\n");
+    }
+    ok = ok && buf_puts(&g, "    EmitVertex();\n}\n");
     ok = ok && buf_puts(&g,
                         "void main()\n{\n"
                         "    float k = " YW_WS_UNIFORM ".x;\n"
                         "    bool squeeze = k != 1.0;\n"
-                        "    if (squeeze && yw_persp_v[0] < 0.5) {\n"
-                        "        float mn = 1e30, mx = -1e30;\n"
-                        "        for (int i = 0; i < 3; i++) {\n"
-                        "            float x = gl_in[i].gl_Position.x / gl_in[i].gl_Position.w;\n"
-                        "            mn = min(mn, x); mx = max(mx, x);\n"
-                        "        }\n"
-                        "        if (mn <= -0.999 && mx >= 0.999) squeeze = false;\n"
+                        "    bool ui = squeeze && yw_persp_v[0] < 0.5;\n"
+                        "    float xs[3];\n"
+                        "    float mn = 1e30, mx = -1e30;\n"
+                        "    for (int i = 0; i < 3; i++) {\n"
+                        "        xs[i] = gl_in[i].gl_Position.x / gl_in[i].gl_Position.w;\n"
+                        "        mn = min(mn, xs[i]); mx = max(mx, xs[i]);\n"
                         "    }\n"
+                        "    if (ui && mn <= -0.999 && mx >= 0.999) { squeeze = false; ui = false; }\n"
                         // 2D layout squeezed into the centred 16:9 area: clip what lies outside the
                         // original screen (off-screen pages, slide-in panels) so it doesn't show in the
                         // side bars. 3D (Hor+), depth-tested draws (yw_ws.y = 0) and full-width
                         // backgrounds are not clipped.
-                        "    bool clip2d = squeeze && yw_persp_v[0] < 0.5 && " YW_WS_UNIFORM ".y > 0.5;\n"
+                        "    bool clip2d = ui && " YW_WS_UNIFORM ".y > 0.5;\n"
                         "    for (int i = 0; i < 3; i++) {\n"
                         "        vec4 p = gl_in[i].gl_Position;\n"
                         "        float aw = abs(p.w) * 1.0005;\n"
-                        "        gl_ClipDistance[0] = clip2d ? aw - p.x : 1.0;\n"
-                        "        gl_ClipDistance[1] = clip2d ? aw + p.x : 1.0;\n"
+                        "        vec2 c = clip2d ? vec2(aw - p.x, aw + p.x) : vec2(1.0);\n"
                         "        if (squeeze) p.x *= k;\n"
-                        "        gl_Position = p;\n");
-    for (int k = 0; ok && k < n; k++)
-        ok = buf_puts(&g, "        ") && buf_puts(&g, v[k].name) && buf_puts(&g, " = yw_v_") && buf_puts(&g, v[k].name) &&
-             buf_puts(&g, "[i];\n");
-    ok = ok && buf_puts(&g, "        EmitVertex();\n    }\n    EndPrimitive();\n}\n");
+                        "        yw_emit(i, p, c);\n"
+                        "    }\n"
+                        "    EndPrimitive();\n"
+                        // UI panels that reach the 16:9 left/right edge are continued to the screen edge by
+                        // repeating their colour/texture along that edge, so menu backgrounds fill the whole
+                        // width without stretching anything inside the 16:9 area.
+                        "    if (clip2d && " YW_WS_UNIFORM ".z > 0.5) {\n"
+                        "        for (int side = -1; side <= 1; side += 2) {\n"
+                        "            float s = float(side);\n"
+                        "            int pi[2], pj[2]; float pt[2], py[2]; int np = 0;\n"
+                        "            for (int e = 0; e < 3; e++) {\n"
+                        "                int i = e, j = (e + 1) % 3;\n"
+                        "                float ei = xs[i] * s, ej = xs[j] * s;\n"
+                        "                if (abs(ej - ei) < 1e-6) continue;\n"
+                        "                float t = (1.0 - ei) / (ej - ei);\n"
+                        "                if (t < 0.0 || t > 1.0) continue;\n"
+                        "                float y = mix(gl_in[i].gl_Position.y / gl_in[i].gl_Position.w,\n"
+                        "                              gl_in[j].gl_Position.y / gl_in[j].gl_Position.w, t);\n"
+                        "                if (np == 1 && abs(y - py[0]) < 1e-5) continue;\n"
+                        "                if (np < 2) { pi[np] = i; pj[np] = j; pt[np] = t; py[np] = y; np++; }\n"
+                        "            }\n"
+                        "            if (np < 2) continue;\n"
+                        // pieces laid out exactly on the edge (panel slices) are always continued; pieces
+                        // crossing it only when large (a full band), so small HUD elements sliding in from
+                        // off-screen are not smeared into the side area
+                        "            float inner = min(min(xs[0] * s, xs[1] * s), xs[2] * s);\n"
+                        "            bool on_edge = abs(xs[0] * s - 1.0) < 0.002 || abs(xs[1] * s - 1.0) < 0.002 ||\n"
+                        "                           abs(xs[2] * s - 1.0) < 0.002;\n"
+                        "            if (!on_edge && inner > 0.4) continue;\n"
+                        "            for (int q = 0; q < 2; q++) {\n"
+                        "                vec4 p = mix(gl_in[pi[q]].gl_Position, gl_in[pj[q]].gl_Position, pt[q]);\n"
+                        "                vec4 inner = p, outer = p;\n"
+                        "                inner.x = s * abs(p.w) * k;\n"
+                        "                outer.x = s * abs(p.w);\n"
+                        "                yw_emit_mix(pi[q], pj[q], pt[q], inner);\n"
+                        "                yw_emit_mix(pi[q], pj[q], pt[q], outer);\n"
+                        "            }\n"
+                        "            EndPrimitive();\n"
+                        "        }\n"
+                        "    }\n"
+                        "}\n");
     if (!ok) {
         free(b.p);
         free(g.p);

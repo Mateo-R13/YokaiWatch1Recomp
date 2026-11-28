@@ -1477,7 +1477,7 @@ static void ws_before_draw(void) {
         if (g_ws_vp_full) ws_x = g_ws_k;
     }
     if (s->loc_ws >= 0 && (s->ws_x != ws_x || s->ws_y != ws_y) && g_gl.p_glUniform4f) {
-        g_gl.p_glUniform4f(s->loc_ws, ws_x, ws_y, 0.0f, 0.0f);
+        g_gl.p_glUniform4f(s->loc_ws, ws_x, ws_y, 1.0f, 0.0f);
         s->ws_x = ws_x;
         s->ws_y = ws_y;
     }
