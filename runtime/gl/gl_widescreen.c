@@ -254,12 +254,23 @@ static char *patch_vertex_gs(const char *src, size_t len, size_t *out_len, char 
                         // original screen (off-screen pages, slide-in panels) so it doesn't show in the
                         // side bars. 3D (Hor+), depth-tested draws (yw_ws.y = 0) and full-width
                         // backgrounds are not clipped.
-                        "    bool clip2d = ui && " YW_WS_UNIFORM ".y > 0.5;\n"
+                        "    bool clip2d = ui && " YW_WS_UNIFORM ".y > 0.5 && " YW_WS_UNIFORM ".y < 1.5;\n"
+                        // Over a 3D scene, UI pieces laid out on the 16:9 left/right edge (dialogue
+                        // portraits) are moved to the screen edge instead, as their art ends there.
+                        "    float shift = 0.0;\n"
+                        "    if (ui && " YW_WS_UNIFORM ".y > 1.5) {\n"
+                        "        bool l = false, r = false;\n"
+                        "        for (int i = 0; i < 3; i++) {\n"
+                        "            if (abs(xs[i] + 1.0) < 0.002) l = true;\n"
+                        "            if (abs(xs[i] - 1.0) < 0.002) r = true;\n"
+                        "        }\n"
+                        "        if (l != r) shift = (l ? -1.0 : 1.0) * (1.0 - k);\n"
+                        "    }\n"
                         "    for (int i = 0; i < 3; i++) {\n"
                         "        vec4 p = gl_in[i].gl_Position;\n"
                         "        float aw = abs(p.w) * 1.0005;\n"
                         "        vec2 c = clip2d ? vec2(aw - p.x, aw + p.x) : vec2(1.0);\n"
-                        "        if (squeeze) p.x *= k;\n"
+                        "        if (squeeze) p.x = p.x * k + shift * p.w;\n"
                         "        yw_emit(i, p, c);\n"
                         "    }\n"
                         "    EndPrimitive();\n"
