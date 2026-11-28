@@ -1473,7 +1473,7 @@ static void ws_before_draw(void) {
     WsProg *s = ws_prog_slot(g_cur_prog, false);
     if (!s || (s->loc_ws < 0 && s->loc_fc < 0)) return;
     // yw_ws.y: 0 = depth-tested draw, 1 = 2D on a menu frame (clip + continue edges),
-    //          2 = 2D over a 3D scene (pieces on the 16:9 edge are moved to the screen edge)
+    //          2 = 2D over a 3D scene (clip only)
     float ws_x = 1.0f, ws_y = g_cur_depth_test ? 0.0f : g_prev_frame_3d ? 2.0f : 1.0f, fc[4] = {0.0f, 0.0f, 1.0f, 1.0f};
     GLuint fbo = g_guest_draw_fbo;
     bool scaled;
