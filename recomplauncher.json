@@ -306,49 +306,6 @@
       "advanced": false
     },
     {
-      "id": "anisotropy",
-      "label": "Anisotropic filtering",
-      "group": "Display",
-      "help": "Keeps ground and wall textures sharp at oblique angles. Negligible performance cost.",
-      "choices": [
-        {
-          "label": "16x (Recommended)",
-          "set": {
-            "anisotropy": "16x"
-          }
-        },
-        {
-          "label": "8x",
-          "set": {
-            "anisotropy": "8x"
-          }
-        },
-        {
-          "label": "4x",
-          "set": {
-            "anisotropy": "4x"
-          }
-        },
-        {
-          "label": "2x",
-          "set": {
-            "anisotropy": "2x"
-          }
-        },
-        {
-          "label": "Off",
-          "set": {
-            "anisotropy": "off"
-          }
-        }
-      ],
-      "defaults": {
-        "anisotropy": "16x"
-      },
-      "in": "main",
-      "advanced": false
-    },
-    {
       "id": "fps_mode",
       "label": "Frame rate",
       "group": "Display",

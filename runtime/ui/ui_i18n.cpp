@@ -333,12 +333,9 @@ static const Entry k_table[STR_COUNT] = {
     {"当前游戏版本 Build ID 尚未验证，为保证内存安全已自动维持原版 30 FPS。", "目前遊戲版本 Build ID 尚未驗證，為確保記憶體安全已自動維持原版 30 FPS。", "Unverified game Build ID detected; safely locked to original 30 FPS.", "未検証のゲーム Build ID のため、安全のためオリジナル 30 FPS に維持されます。", "미확인 게임 Build ID로 인해 안전을 위해 원본 30 FPS로 유지됩니다."},
     {"启用原生 60 FPS（推荐）", "啟用原生 60 FPS（推薦）", "Enable Native 60 FPS", "ネイティブ 60 FPS を有効化", "네이티브 60 FPS 활성화"},
 
-    // Image quality: 3x/4x internal resolution & anisotropic filtering
+    // Image quality: 3x/4x internal resolution & ultrawide
     {"3.0x (3240p 6K)", "3.0x (3240p 6K)", "3.0x (3240p 6K)", "3.0x (3240p 6K)", "3.0x (3240p 6K)"},
     {"4.0x (4320p 8K)", "4.0x (4320p 8K)", "4.0x (4320p 8K)", "4.0x (4320p 8K)", "4.0x (4320p 8K)"},
-    {"各向异性过滤", "各向異性過濾", "Anisotropic Filtering", "異方性フィルタリング", "이방성 필터링"},
-    {"关闭", "關閉", "Off", "オフ", "끄기"},
-    {"让斜视角下的地面与墙面纹理保持清晰；性能开销极低，对新加载的纹理生效。", "讓斜視角下的地面與牆面紋理保持清晰；效能開銷極低，對新載入的紋理生效。", "Keeps ground and wall textures sharp at oblique angles; negligible cost, applies to newly loaded textures.", "斜めから見た地面や壁のテクスチャを鮮明に保ちます。負荷はごくわずかで、新しく読み込まれたテクスチャに適用されます。", "비스듬한 각도의 바닥·벽 텍스처를 선명하게 유지합니다. 부하가 거의 없으며 새로 불러온 텍스처에 적용됩니다."},
     {"超宽屏（需重启）", "超寬螢幕（需重啟）", "Ultrawide (Restart)", "ウルトラワイド (再起動で反映)", "울트라와이드 (재시작 필요)"},
     {"关闭（16:9）", "關閉（16:9）", "Off (16:9)", "オフ (16:9)", "끄기 (16:9)"},
     {"自动（匹配窗口）", "自動（匹配視窗）", "Auto (Match Window)", "自動 (ウィンドウに合わせる)", "자동 (창에 맞춤)"},

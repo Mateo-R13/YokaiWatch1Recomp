@@ -566,10 +566,6 @@ static bool is_canvas_alloc(GLsizei w, GLsizei h, GLenum fmt, bool is_rbo) {
     return fmt == 0x1908 /*GL_RGBA*/ || fmt == 0x8058 /*GL_RGBA8*/;
 }
 
-// Minification filters requested by the game (NEAREST, LINEAR, 4x *_MIPMAP_*) & anisotropy applications
-static uint64_t g_minf_counts[6];
-static uint64_t g_aniso_applied;
-
 static int g_sh_audit_total;
 static int g_sh_audit_fragcoord;
 static int g_sh_audit_texsize;
@@ -1302,12 +1298,6 @@ void gl_hle_log_summary(void) {
     LOG("[gl] SUMMARY widescreen: active=%d virtual=%dx%d pillar_x=%d clip_x=%.4f patched_vs=%llu patched_fs=%llu\n",
         g_ws_active ? 1 : 0, g_vfbo_w, g_vfbo_h, g_ws_off_px, (double)g_ws_k,
         (unsigned long long)g_ws_patched_vs, (unsigned long long)g_ws_patched_fs);
-    LOG("[gl] SUMMARY min_filter: nearest=%llu linear=%llu nearest_mip_nearest=%llu linear_mip_nearest=%llu "
-        "nearest_mip_linear=%llu linear_mip_linear=%llu aniso_applied=%llu (anisotropy=%s)\n",
-        (unsigned long long)g_minf_counts[0], (unsigned long long)g_minf_counts[1],
-        (unsigned long long)g_minf_counts[2], (unsigned long long)g_minf_counts[3],
-        (unsigned long long)g_minf_counts[4], (unsigned long long)g_minf_counts[5],
-        (unsigned long long)g_aniso_applied, g_settings.anisotropy > 0 ? "on" : "off");
     uint64_t astc_calls = 0, astc_ns = 0;
     if (g_ncomp_fmts == 0) {
         LOG("[gl] SUMMARY compressed_tex: none\n");
@@ -2346,49 +2336,9 @@ static void hle_glTexImage2D(Cpu *c) {
         gl_trace_on_tex_image_2d(tex_id, target, int_fmt, w, h, real_w, real_h, scaled, trace_poll_err());
     }
 }
-// Anisotropic filtering: when the game selects a linear-mipmap minification filter, also raise the
-// texture's max anisotropy (GL 4.6 core / EXT_texture_filter_anisotropic, same enums). Nearest-mipmap
-// filters are left alone so deliberately pixelated textures keep their look.
-#define YW_GL_TEXTURE_MIN_FILTER         0x2801
-#define YW_GL_LINEAR_MIPMAP_NEAREST      0x2701
-#define YW_GL_LINEAR_MIPMAP_LINEAR       0x2703
-#define YW_GL_TEXTURE_MAX_ANISOTROPY     0x84FE
-#define YW_GL_MAX_TEXTURE_MAX_ANISOTROPY 0x84FF
-static float g_aniso_max_hw = -1.0f;
-static void apply_anisotropy(GLenum target, GLenum pname, GLint min_filter) {
-    if (pname != YW_GL_TEXTURE_MIN_FILTER) return;
-    if (min_filter == 0x2600 || min_filter == 0x2601) g_minf_counts[min_filter - 0x2600]++;
-    else if (min_filter >= 0x2700 && min_filter <= 0x2703) g_minf_counts[2 + (min_filter - 0x2700)]++;
-    if (min_filter != YW_GL_LINEAR_MIPMAP_NEAREST && min_filter != YW_GL_LINEAR_MIPMAP_LINEAR) return;
-    int mode = g_settings.anisotropy;
-    if (mode <= ANISO_OFF || mode >= N_ANISO || !g_gl.p_glTexParameterf) return;
-    if (g_aniso_max_hw < 0.0f) {
-        GLfloat hw = 0.0f;
-        if (g_gl.p_glGetFloatv) g_gl.p_glGetFloatv(YW_GL_MAX_TEXTURE_MAX_ANISOTROPY, &hw);
-        if (g_gl.p_glGetError) (void)g_gl.p_glGetError();  // swallow INVALID_ENUM on drivers without it
-        g_aniso_max_hw = hw >= 1.0f ? hw : 0.0f;
-        LOG("[gl] anisotropic filtering: hw max %.0fx, requested %dx\n", (double)g_aniso_max_hw, 1 << mode);
-    }
-    if (g_aniso_max_hw < 2.0f) return;
-    float level = (float)(1 << mode);  // ANISO_2X=1 -> 2, ... ANISO_16X=4 -> 16
-    if (level > g_aniso_max_hw) level = g_aniso_max_hw;
-    g_gl.p_glTexParameterf(target, YW_GL_TEXTURE_MAX_ANISOTROPY, level);
-    g_aniso_applied++;
-}
-
-static void hle_glTexParameterf(Cpu *c) {
-    g_gl.p_glTexParameterf(U32(0), U32(1), F32(0));
-    apply_anisotropy(U32(0), U32(1), (GLint)F32(0));
-}
-static void hle_glTexParameterfv(Cpu *c) {
-    const GLfloat *v = (const GLfloat *)CPTR(2);
-    g_gl.p_glTexParameterfv(U32(0), U32(1), v);
-    if (v) apply_anisotropy(U32(0), U32(1), (GLint)v[0]);
-}
-static void hle_glTexParameteri(Cpu *c) {
-    g_gl.p_glTexParameteri(U32(0), U32(1), I32(2));
-    apply_anisotropy(U32(0), U32(1), I32(2));
-}
+static void hle_glTexParameterf(Cpu *c) { g_gl.p_glTexParameterf(U32(0), U32(1), F32(0)); }
+static void hle_glTexParameterfv(Cpu *c) { g_gl.p_glTexParameterfv(U32(0), U32(1), (const GLfloat *)CPTR(2)); }
+static void hle_glTexParameteri(Cpu *c) { g_gl.p_glTexParameteri(U32(0), U32(1), I32(2)); }
 static void hle_glTexSubImage2D(Cpu *c) {
     g_gl.p_glTexSubImage2D(U32(0), I32(1), I32(2), I32(3), I32(4), I32(5), U32(6), U32(7), STK_PTR(0));
 }
