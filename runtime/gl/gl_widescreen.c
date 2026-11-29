@@ -220,22 +220,24 @@ static char *patch_vertex_gs(const char *src, size_t len, size_t *out_len, char 
         ok = buf_puts(&g, "    ") && buf_puts(&g, v[k].name) && buf_puts(&g, " = yw_v_") && buf_puts(&g, v[k].name) &&
              buf_puts(&g, "[i];\n");
     ok = ok && buf_puts(&g, "    EmitVertex();\n}\n");
-    // yw_emit_mix(i, j, t, pos): emits a point on the edge i->j (varyings interpolated; non-float
-    // varyings take the nearer vertex's value).
-    ok = ok && buf_puts(&g, "void yw_emit_mix(int i, int j, float t, vec4 pos)\n{\n"
+    // yw_emit_bary(b, pos): emits pos with the varyings at barycentric weights b of the input triangle
+    // (b may lie slightly outside it: the varyings are affine over a 2D quad). Non-float varyings take
+    // the most heavily weighted vertex's value.
+    ok = ok && buf_puts(&g, "void yw_emit_bary(vec3 b, vec4 pos)\n{\n"
                             "    gl_ClipDistance[0] = 1.0;\n    gl_ClipDistance[1] = 1.0;\n"
-                            "    gl_Position = pos;\n");
+                            "    gl_Position = pos;\n"
+                            "    int m = b.x >= b.y && b.x >= b.z ? 0 : b.y >= b.z ? 1 : 2;\n");
     for (int k = 0; ok && k < n; k++) {
         bool mixable = !v[k].array[0] && !strstr(v[k].decl, "flat") && !strstr(v[k].decl, "ivec") &&
                        !strstr(v[k].decl, "uvec") && !strstr(v[k].decl, "bvec") &&
                        (strstr(v[k].decl, "float") || strstr(v[k].decl, "vec"));
-        ok = buf_puts(&g, "    ") && buf_puts(&g, v[k].name) && buf_puts(&g, " = ");
+        const char *nm = v[k].name;
+        ok = buf_puts(&g, "    ") && buf_puts(&g, nm) && buf_puts(&g, " = ");
         if (mixable)
-            ok = ok && buf_puts(&g, "mix(yw_v_") && buf_puts(&g, v[k].name) && buf_puts(&g, "[i], yw_v_") &&
-                 buf_puts(&g, v[k].name) && buf_puts(&g, "[j], t);\n");
+            ok = ok && buf_puts(&g, "b.x * yw_v_") && buf_puts(&g, nm) && buf_puts(&g, "[0] + b.y * yw_v_") &&
+                 buf_puts(&g, nm) && buf_puts(&g, "[1] + b.z * yw_v_") && buf_puts(&g, nm) && buf_puts(&g, "[2];\n");
         else
-            ok = ok && buf_puts(&g, "t < 0.5 ? yw_v_") && buf_puts(&g, v[k].name) && buf_puts(&g, "[i] : yw_v_") &&
-                 buf_puts(&g, v[k].name) && buf_puts(&g, "[j];\n");
+            ok = ok && buf_puts(&g, "yw_v_") && buf_puts(&g, nm) && buf_puts(&g, "[m];\n");
     }
     ok = ok && buf_puts(&g, "    EmitVertex();\n}\n");
     ok = ok && buf_puts(&g,
@@ -243,13 +245,25 @@ static char *patch_vertex_gs(const char *src, size_t len, size_t *out_len, char 
                         "    float k = " YW_WS_UNIFORM ".x;\n"
                         "    bool squeeze = k != 1.0;\n"
                         "    bool ui = squeeze && yw_persp_v[0] < 0.5;\n"
-                        "    float xs[3];\n"
-                        "    float mn = 1e30, mx = -1e30;\n"
+                        "    float xs[3], ys[3];\n"
+                        "    float mn = 1e30, mx = -1e30, mny = 1e30, mxy = -1e30;\n"
                         "    for (int i = 0; i < 3; i++) {\n"
                         "        xs[i] = gl_in[i].gl_Position.x / gl_in[i].gl_Position.w;\n"
+                        "        ys[i] = gl_in[i].gl_Position.y / gl_in[i].gl_Position.w;\n"
                         "        mn = min(mn, xs[i]); mx = max(mx, xs[i]);\n"
+                        "        mny = min(mny, ys[i]); mxy = max(mxy, ys[i]);\n"
                         "    }\n"
-                        "    if (ui && mn <= -0.999 && mx >= 0.999) { squeeze = false; ui = false; }\n"
+                        // signed area (winding) of the source triangle in normalized device coordinates
+                        "    float area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (xs[2] - xs[0]) * (ys[1] - ys[0]);\n"
+                        // full-screen layers stay stretched to the widened edges: triangles spanning the
+                        // full width, and over a 3D scene also full-height triangles reaching past a side
+                        // edge. A full-screen overlay is cut into triangles of which only some span the full
+                        // width (the street's sun glare: x = -1.04..1.04, its left triangle -1.04..-0.50);
+                        // stretching some and squeezing others tore the layer apart at the 16:9 edge.
+                        "    bool overlay = mn <= -0.999 && mx >= 0.999;\n"
+                        "    if (" YW_WS_UNIFORM ".y > 1.5 && mny <= -0.95 && mxy >= 0.95 && (mn < -1.001 || mx > 1.001))\n"
+                        "        overlay = true;\n"
+                        "    if (ui && overlay) { squeeze = false; ui = false; }\n"
                         // 2D layout squeezed into the centred 16:9 area: clip what lies outside the
                         // original screen (off-screen pages, slide-in panels) so it doesn't show in the
                         // side bars. 3D (Hor+), depth-tested draws (yw_ws.y = 0) and full-width
@@ -271,19 +285,23 @@ static char *patch_vertex_gs(const char *src, size_t len, size_t *out_len, char 
                         "    if (extend && " YW_WS_UNIFORM ".z > 0.5) {\n"
                         "        for (int side = -1; side <= 1; side += 2) {\n"
                         "            float s = float(side);\n"
-                        "            int pi[2], pj[2]; float pt[2], py[2]; int np = 0;\n"
+                        // the triangle's extent along the edge line: its lowest [0] and highest [1] point
+                        // there. Vertices within a small tolerance of the edge count as on it, so slices laid
+                        // out to end at the edge are continued even when rounding puts them just inside it.
+                        "            float py[2];\n"
+                        "            py[0] = 1e30; py[1] = -1e30;\n"
                         "            for (int e = 0; e < 3; e++) {\n"
                         "                int i = e, j = (e + 1) % 3;\n"
                         "                float ei = xs[i] * s, ej = xs[j] * s;\n"
-                        "                if (abs(ej - ei) < 1e-6) continue;\n"
-                        "                float t = (1.0 - ei) / (ej - ei);\n"
-                        "                if (t < 0.0 || t > 1.0) continue;\n"
-                        "                float y = mix(gl_in[i].gl_Position.y / gl_in[i].gl_Position.w,\n"
-                        "                              gl_in[j].gl_Position.y / gl_in[j].gl_Position.w, t);\n"
-                        "                if (np == 1 && abs(y - py[0]) < 1e-5) continue;\n"
-                        "                if (np < 2) { pi[np] = i; pj[np] = j; pt[np] = t; py[np] = y; np++; }\n"
+                        "                float t = -1.0;\n"
+                        "                if (abs(ei - 1.0) < 0.002) t = 0.0;\n"
+                        "                else if ((ei - 1.0) * (ej - 1.0) < 0.0) t = (1.0 - ei) / (ej - ei);\n"
+                        "                if (t < 0.0) continue;\n"
+                        "                float y = mix(ys[i], ys[j], t);\n"
+                        "                py[0] = min(py[0], y);\n"
+                        "                py[1] = max(py[1], y);\n"
                         "            }\n"
-                        "            if (np < 2) continue;\n"
+                        "            if (py[1] - py[0] < 1e-5 || abs(area) < 1e-9) continue;\n"
                         // pieces laid out exactly on the edge (panel slices) are always continued; pieces
                         // crossing it only when large (a full band), so small HUD elements sliding in from
                         // off-screen are not smeared into the side area
@@ -291,13 +309,28 @@ static char *patch_vertex_gs(const char *src, size_t len, size_t *out_len, char 
                         "            bool on_edge = abs(xs[0] * s - 1.0) < 0.002 || abs(xs[1] * s - 1.0) < 0.002 ||\n"
                         "                           abs(xs[2] * s - 1.0) < 0.002;\n"
                         "            if (!on_edge && inner > 0.4) continue;\n"
-                        "            for (int q = 0; q < 2; q++) {\n"
-                        "                vec4 p = mix(gl_in[pi[q]].gl_Position, gl_in[pj[q]].gl_Position, pt[q]);\n"
+                        // the strip keeps the source triangle's winding (some UI draws have face culling on;
+                        // the mirrored side would otherwise come out as a back face)
+                        "            bool flip = s * (1.0 - k) * area < 0.0;\n"
+                        // the colour/texture repeated outwards is taken a few pixels inside the piece, not on
+                        // its outermost texel column: sprite edges are often transparent there (the save
+                        // menu's footer: its right end column, filtered against the atlas padding, drew an
+                        // invisible strip)
+                        "            float d = min(0.004, 0.5 * (mx - mn));\n"
+                        "            for (int qq = 0; qq < 2; qq++) {\n"
+                        "                int q = flip ? 1 - qq : qq;\n"
+                        "                float sx = s * (1.0 - d), sy = py[q];\n"
+                        "                vec3 bw;\n"
+                        "                bw.y = ((sx - xs[0]) * (ys[2] - ys[0]) - (sy - ys[0]) * (xs[2] - xs[0])) / area;\n"
+                        "                bw.z = ((xs[1] - xs[0]) * (sy - ys[0]) - (ys[1] - ys[0]) * (sx - xs[0])) / area;\n"
+                        "                bw.x = 1.0 - bw.y - bw.z;\n"
+                        "                vec4 p = bw.x * gl_in[0].gl_Position + bw.y * gl_in[1].gl_Position +\n"
+                        "                         bw.z * gl_in[2].gl_Position;\n"
                         "                vec4 inner = p, outer = p;\n"
                         "                inner.x = s * abs(p.w) * k;\n"
                         "                outer.x = s * abs(p.w);\n"
-                        "                yw_emit_mix(pi[q], pj[q], pt[q], inner);\n"
-                        "                yw_emit_mix(pi[q], pj[q], pt[q], outer);\n"
+                        "                yw_emit_bary(bw, inner);\n"
+                        "                yw_emit_bary(bw, outer);\n"
                         "            }\n"
                         "            EndPrimitive();\n"
                         "        }\n"
